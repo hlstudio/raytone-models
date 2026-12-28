@@ -96,14 +96,62 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         self.assertIn("--build-arg PYTORCH_FIND_LINKS=https://mirror.example/pytorch-wheels/cpu/", log)
         self.assertLess(log.index("--build-arg ENGINE_BASE"), log.index("-f "))   # args precede the Dockerfile
 
+    def test_llamacpp_amd_gfx1151_uses_its_own_dockerfile_and_rocm_overrides(self):
+        r = self.run_script("llamacpp-amd-gfx1151")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn(f"-f {ROOT}/engines/llamacpp/Dockerfile.amd-gfx1151 -t raytone/llamacpp-amd-gfx1151:local {ROOT}/engines/llamacpp", log)
+        self.assertNotIn("--build-arg", log)
+        rec = json.loads(self.engines.read_text())["llamacpp-amd-gfx1151"]
+        self.assertEqual((rec["platform"], rec["cpu_arch"], rec["image"]),
+                         ("amd-gfx1151", "x86_64", f"raytone/llamacpp-amd-gfx1151@{ID}"))
+        # the Spark llama.cpp build is not renamed or redirected
+        self.log.unlink()
+        r = self.run_script("llamacpp")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-f {ROOT}/engines/llamacpp/Dockerfile -t raytone/llamacpp:local {ROOT}/engines/llamacpp", self.log.read_text())
+        self.log.unlink()
+        env = dict(self.env, RAYTONE_ROCM_BASE="mirror.example/rocm/dev-ubuntu-24.04:latest",
+                   RAYTONE_APT_MIRROR="https://mirror.example/ubuntu",
+                   RAYTONE_LLAMA_CPP_JOBS="12")
+        r = subprocess.run([str(ROOT / "scripts" / "build-engine"), "llamacpp-amd-gfx1151"], env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn("--build-arg ROCM_BASE=mirror.example/rocm/dev-ubuntu-24.04:latest", log)
+        self.assertIn("--build-arg APT_MIRROR=https://mirror.example/ubuntu", log)
+        self.assertIn("--build-arg LLAMA_CPP_JOBS=12", log)
+        self.assertLess(log.index("--build-arg ROCM_BASE"), log.index("-f "))
+
     def test_amd_engine_built_from_an_explicit_directory_uses_its_plain_dockerfile(self):
         d = pathlib.Path(self.tmp.name) / "ctx"
         d.mkdir()
         (d / "Dockerfile").write_text("FROM x\n")
         (d / "Dockerfile.amd64").write_text("FROM y\n")
-        r = self.run_script("scene-cpu-amd64", str(d))
+        (d / "Dockerfile.amd-gfx1151").write_text("FROM z\n")
+        for name, record_arch in (("scene-cpu-amd64", "amd64"), ("llamacpp-amd-gfx1151", "x86_64")):
+            if self.log.exists():
+                self.log.unlink()
+            r = self.run_script(name, str(d))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"-f {d}/Dockerfile -t raytone/{name}:local {d}", self.log.read_text())
+            rec = json.loads(self.engines.read_text())[name]
+            self.assertEqual((rec["platform"], rec["cpu_arch"]), ("amd-gfx1151", record_arch))
+
+    def test_spark_llamacpp_keeps_its_own_dockerfile_when_rocm_overrides_are_set(self):
+        # the ROCm build arguments only make sense for the gfx1151 build; the Spark image is
+        # still engines/llamacpp/Dockerfile and its record carries no AMD platform
+        env = dict(self.env, RAYTONE_ROCM_BASE="mirror.example/rocm/dev-ubuntu-24.04:latest",
+                   RAYTONE_LLAMA_CPP_JOBS="12", RAYTONE_APT_MIRROR="https://mirror.example/ubuntu")
+        r = subprocess.run([str(ROOT / "scripts" / "build-engine"), "llamacpp"], env=env,
+                           capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"-f {d}/Dockerfile -t raytone/scene-cpu-amd64:local {d}", self.log.read_text())
+        log = self.log.read_text()
+        self.assertIn(f"-f {ROOT}/engines/llamacpp/Dockerfile -t raytone/llamacpp:local {ROOT}/engines/llamacpp", log)
+        rec = json.loads(self.engines.read_text())["llamacpp"]
+        self.assertEqual(rec["image"], f"raytone/llamacpp@{ID}")
+        self.assertNotIn("platform", rec)
+        self.assertNotIn("cpu_arch", rec)
 
     def test_names_follow_the_spec(self):
         # From Codex's review of PR #13: a name the spec refuses must not build
