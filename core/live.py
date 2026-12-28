@@ -43,7 +43,7 @@ def video_sizes(fan_conf="/etc/nvfancontrol.conf", *, platform=None):
     where nvfancontrol uses the Thor edition's curve, or where there is no nvfancontrol at all.
     On an AMD gfx1151 host no video size is certified yet, so the absence of nvfancontrol there
     must not open 768p."""
-    if platform is not None and platform.is_amd:
+    if platform is not None and platform.is_amd_host:
         return ["480p"]
     try:
         os.lstat(fan_conf)

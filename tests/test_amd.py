@@ -376,13 +376,14 @@ class AmdHelperTests(unittest.TestCase):
         self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata", "--serve"])
         with self.assertRaisesRegex(helper.HelperError, "external GPU work"):
             helper.run_argv("qwen38-27b", **self.paths)
-        # while the first ExecStart holds the run lock, a second one and a new start are refused
+        # while the first ExecStart holds the run lock (tagged with its instance id), a second
+        # ExecStart and a start of a DIFFERENT instance are refused
         shutil.rmtree(self.proc / "23352")
-        self.assertIsInstance(helper._RUN_LOCK_FDS[-1], object)
+        self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
         with self.assertRaisesRegex(helper.HelperError, "already running"):
             helper.run_argv("qwen38-27b", **self.paths)
-        with self.assertRaisesRegex(helper.HelperError, "already running"):
-            self.start(amd_gpu_spec())
+        with self.assertRaisesRegex(helper.HelperError, r"already running \(qwen38-27b\)"):
+            self.start(amd_gpu_spec(id="other", served_name="other", port=18002))
 
     def test_start_waits_for_execstart_then_releases_the_gate(self):
         self.write_handoff()
@@ -390,12 +391,78 @@ class AmdHelperTests(unittest.TestCase):
         def systemctl(args):
             self.calls.append(args)
             if args[0] == "start":
-                helper._RUN_LOCK_FDS.append(helper._acquire_run_lock(self.run_lock))
+                helper._RUN_LOCK_FDS.append(helper._acquire_run_lock(self.run_lock, "qwen38-27b"))
         self.start(amd_gpu_spec(), systemctl=systemctl, run_wait=1.0, sleep=lambda s: None)
         self.assertEqual(self.calls, [["start", "raytone-engine@qwen38-27b.service"]])
-        # the run lock is now held: a new start sees an engine already running
-        with self.assertRaisesRegex(helper.HelperError, "already running"):
+        self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+        with self.assertRaisesRegex(helper.HelperError, r"already running \(qwen38-27b\)"):
+            self.start(amd_gpu_spec(id="other", served_name="other", port=18002))
+
+    def test_replacing_the_same_instance_stops_the_old_engine_and_waits_for_its_release(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())              # registers the instance (run_wait=0: no ExecStart yet)
+        self.calls.clear()
+        old = helper._acquire_run_lock(self.run_lock, "qwen38-27b")
+        helper._RUN_LOCK_FDS.append(old)
+
+        def systemctl(args):
+            self.calls.append(args)
+            if args[0] == "start":
+                helper._RUN_LOCK_FDS.append(helper._acquire_run_lock(self.run_lock, "qwen38-27b"))
+
+        def sleep(_):
+            # the old unit exits after `systemctl stop` and releases its lock
+            old.close()
+            helper._RUN_LOCK_FDS.remove(old)
+        self.start(amd_gpu_spec(), systemctl=systemctl, run_wait=1.0, sleep=sleep)
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"],
+                                      ["start", "raytone-engine@qwen38-27b.service"]])
+        self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+
+    def test_unreadable_cmdline_fd_table_or_fd_link_refuses(self):
+        self.write_handoff()
+        self.fake_proc(700, "worker", ["worker"])
+        (self.proc / "700" / "cmdline").unlink()
+        with self.assertRaisesRegex(helper.HelperError, "cannot read .*cmdline"):
             self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "700")
+        self.fake_proc(701, "worker", ["worker"], fds=["/dev/null"])
+        fd_dir = self.proc / "701" / "fd"
+        os.chmod(fd_dir, 0)
+        try:
+            with self.assertRaisesRegex(helper.HelperError, "cannot read"):
+                self.start(amd_gpu_spec())
+        finally:
+            os.chmod(fd_dir, 0o755)
+        self.assertEqual(self.calls, [])
+
+    def test_run_lock_is_tagged_and_survives_exec(self):
+        import sys
+        code = ("import fcntl, os, sys\n"
+                "f = open(sys.argv[1], 'a+')\n"
+                "fcntl.flock(f, fcntl.LOCK_EX)\n"
+                "f.seek(0); f.truncate(); f.write('qwen38-27b'); f.flush()\n"
+                "os.set_inheritable(f.fileno(), True)\n"
+                "os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(30)'])\n")
+        child = subprocess.Popen([sys.executable, "-c", code, str(self.run_lock)])
+        try:
+            for _ in range(100):
+                if helper._run_lock_info(self.run_lock) == "qwen38-27b":
+                    break
+                __import__("time").sleep(0.02)
+            self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+            self.assertIsNone(helper._run_lock_info(self.run_lock.parent / "absent.lock"))
+            self.write_handoff()
+            with self.assertRaisesRegex(helper.HelperError, r"already running \(qwen38-27b\)"):
+                self.start(amd_gpu_spec(id="other", served_name="other", port=18002))
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+        for _ in range(100):
+            if helper._run_lock_info(self.run_lock) is None:
+                break
+            __import__("time").sleep(0.02)
+        self.assertIsNone(helper._run_lock_info(self.run_lock))
 
     def test_start_fails_if_execstart_never_takes_the_run_lock(self):
         self.write_handoff()
@@ -520,6 +587,8 @@ class AmdLiveTests(unittest.TestCase):
     def test_amd_video_sizes_never_auto_opens_768p(self):
         missing = pathlib.Path(self.tmp.name) / "no-nvfancontrol.conf"
         self.assertEqual(live.video_sizes(missing, platform=self.plat), ["480p"])
+        uncertified = platform_mod.Platform(platform_mod.PROFILE_UNSUPPORTED, "x86_64", vendor="amd", reason="x")
+        self.assertEqual(live.video_sizes(missing, platform=uncertified), ["480p"])
         self.assertEqual(live.video_sizes(missing), ["480p", "768p"])   # legacy hosts unchanged
 
 

@@ -155,17 +155,28 @@ def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
 
 
 def _proc_identity(pid_dir):
+    """(comm, argv tokens) of a live process, or None when it exited or has an empty cmdline
+    (kernel threads, zombies).  A process that still exists but whose cmdline or comm cannot be
+    read makes the scan inconclusive: raise, never skip."""
     try:
         raw = (pid_dir / "cmdline").read_bytes()
-    except OSError:
+    except FileNotFoundError:
+        if pid_dir.exists():
+            raise HelperError(f"cannot read {pid_dir}/cmdline to verify external GPU work") from None
         return None
+    except OSError as e:
+        raise HelperError(f"cannot read {pid_dir}/cmdline to verify external GPU work: {e}") from None
     tokens = [t.decode("utf-8", "replace") for t in raw.split(b"\0") if t]
     if not tokens:
         return None
     try:
         comm = (pid_dir / "comm").read_text(errors="replace").strip()
-    except OSError:
-        comm = ""
+    except FileNotFoundError:
+        if pid_dir.exists():
+            raise HelperError(f"cannot read {pid_dir}/comm to verify external GPU work") from None
+        return None
+    except OSError as e:
+        raise HelperError(f"cannot read {pid_dir}/comm to verify external GPU work: {e}") from None
     return comm, tokens
 
 
@@ -275,7 +286,11 @@ def device_holders(devices, proc_root="/proc", *, exclude=()):
         for fd in fds:
             try:
                 target = os.readlink(fd)
-            except OSError:
+            except FileNotFoundError:
+                continue                   # the process closed the descriptor meanwhile
+            except OSError as e:
+                if d.exists():
+                    raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
                 continue
             if target in targets:
                 try:
@@ -328,22 +343,28 @@ def gpu_lock(path=GPU_LOCK):
         yield f
 
 
-def _run_lock_held(path):
-    """True when an ExecStart (docker run) holds the run lock; False when it is free."""
+def _run_lock_info(path):
+    """None when the run lock is free, else the instance id recorded in it (or "unknown")."""
     p = pathlib.Path(path)
     if not p.exists():
-        return False
+        return None
     with open(p, "a+") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return True
-        fcntl.flock(f, fcntl.LOCK_UN)
-        return False
+            pass                           # held: read who holds it
+        else:
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return None
+    try:
+        return p.read_text(encoding="utf-8", errors="replace").strip() or "unknown"
+    except OSError:
+        return "unknown"
 
 
-def _acquire_run_lock(path):
-    """Take gpu-run.lock for the life of this process (kept inheritable across execvp)."""
+def _acquire_run_lock(path, instance_id):
+    """Take gpu-run.lock for the life of this process (kept inheritable across execvp) and write
+    the instance id into it, so a waiting start() knows which ExecStart took the lock."""
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     f = open(p, "a+")
@@ -352,6 +373,10 @@ def _acquire_run_lock(path):
     except BlockingIOError:
         f.close()
         raise HelperError("a raytone-models GPU engine is already running") from None
+    f.seek(0)
+    f.truncate()
+    f.write(instance_id)
+    f.flush()
     os.set_inheritable(f.fileno(), True)
     return f
 
@@ -407,18 +432,25 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
     policy = policy_loader()
     _check_model(s, store)
     info = _check_image(s, local_images, platform=plat, inspect=inspect, entries=local_entries)
+    amd_gpu = _amd_gpu_engine(s, plat)
+    replacing = None
     with contextlib.ExitStack() as stack:
-        if _amd_gpu_engine(s, plat):
+        if amd_gpu:
             stack.enter_context(gpu_lock(lock_path))
-            if _run_lock_held(run_lock_path):
-                raise HelperError("a raytone-models GPU engine is already running")
+            holder = _run_lock_info(run_lock_path)
+            if holder is not None:
+                if holder != s.id:
+                    raise HelperError(f"a raytone-models GPU engine is already running ({holder})")
+                # the same instance may be replaced: stop the old unit and wait for its
+                # ExecStart (docker run) to release the run lock before starting the new one
+                replacing = holder
         user, groups = engine_user(plat) if (plat is not None and plat.is_amd_host) else engine_user()
         try:
             platform_mod.authorize(s, platform=plat, policy=policy, image_info=info, user=user, groups=groups,
                                    kfd_node=kfd_node)
         except platform_mod.PlatformError as e:
             raise HelperError(str(e)) from None
-        if _amd_gpu_engine(s, plat):
+        if amd_gpu:
             _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
                               proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
                               kfd_node=kfd_node)
@@ -445,6 +477,12 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
         if s.id in registered:
             # `systemctl start` leaves a running unit as it is: stop the old instance first
             systemctl(["stop", unit])
+        if replacing is not None and run_wait > 0:
+            deadline = time.monotonic() + run_wait
+            while _run_lock_info(run_lock_path) is not None:
+                if time.monotonic() >= deadline:
+                    raise HelperError(f"the previous {s.id} did not release the GPU within {run_wait:g}s")
+                sleep(0.05)
         entry = _registry(run_dir) / f"{s.id}.json"
         _write(entry, s.to_json())
         try:
@@ -452,12 +490,13 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
         except subprocess.CalledProcessError as e:
             entry.unlink(missing_ok=True)
             raise HelperError(f"{unit} did not start ({e.returncode})") from None
-        if _amd_gpu_engine(s, plat) and run_wait > 0:
+        if amd_gpu and run_wait > 0:
             # The unit is Type=simple: systemctl returns before the gate in ExecStart has run.
-            # Keep gpu.lock until ExecStart holds gpu-run.lock, so a second start cannot pass
-            # the gate in the window between registration and the container opening the device.
+            # Keep gpu.lock until THIS instance's ExecStart holds gpu-run.lock (the id written in
+            # the lock proves it is ours, not a still-exiting previous engine), so a second start
+            # cannot pass the gate in the window between registration and the device opening.
             deadline = time.monotonic() + run_wait
-            while not _run_lock_held(run_lock_path):
+            while _run_lock_info(run_lock_path) != s.id:
                 if time.monotonic() >= deadline:
                     entry.unlink(missing_ok=True)
                     with contextlib.suppress(OSError, subprocess.CalledProcessError):
@@ -517,9 +556,9 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
         _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
                           proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
                           kfd_node=kfd_node)
-        # Held until docker run exits (inherited across execvp); a second GPU engine or a
-        # restart of this unit while it is running is refused by the same lock.
-        _RUN_LOCK_FDS.append(_acquire_run_lock(run_lock_path))
+        # Held until docker run exits (inherited across execvp) and tagged with this instance id;
+        # a second GPU engine or a restart while it runs is refused by the same lock.
+        _RUN_LOCK_FDS.append(_acquire_run_lock(run_lock_path, s.id))
     return engines.docker_argv(s, store=str(store), cache=str(pathlib.Path(cache) / s.id), user=user,
                                groups=groups, platform=plat)
 
