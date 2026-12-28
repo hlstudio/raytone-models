@@ -66,10 +66,19 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn("denied" if error else "Could not start K3s", err.getvalue())
             env.execvpe.assert_not_called()
 
+    def test_launch_allows_one_slow_recovery(self):
+        for console in (False, True):
+            with self.subTest(console=console), patch.object(workspace, "_state", return_value="active"), \
+                    patch.object(workspace.time, "monotonic", side_effect=[0, 1, 258, 260, 260]), \
+                    patch.object(workspace.time, "sleep"), \
+                    patch.object(workspace, "_ready", side_effect=[False, True, True, True]) as probe:
+                workspace.ensure_ready(Mock(), console=console)
+                self.assertEqual(probe.call_args.args[1], 300)
+
     def test_total_timeout_even_if_workspace_never_ready(self):
         env = Mock()
         with patch.object(workspace, "_state", return_value="active"), patch.object(workspace, "_ready", return_value=False), \
-                patch.object(workspace.time, "monotonic", side_effect=[0, 1, 121]), redirect_stderr(io.StringIO()) as err:
+                patch.object(workspace.time, "monotonic", side_effect=[0, 1, 300]), redirect_stderr(io.StringIO()) as err:
             self.assertEqual(self.launch(env), 1)
         self.assertIn("timed out", err.getvalue())
         env.execvpe.assert_not_called()

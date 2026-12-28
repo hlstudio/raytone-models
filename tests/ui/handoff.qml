@@ -78,6 +78,7 @@ ShellRoot {
             case 6:
                 if (be.workspaceStarting) return
                 if (!workspace.enabled || !be.workspaceFailed) return root.fail("no retry")
+                if (be.lastError !== "Workspace unavailable") return root.fail("lost launch error")
                 ui.current = 4
                 const chat = root.find(ui, "chatPage")
                 const input = root.find(ui, "chatInput")
@@ -121,6 +122,12 @@ ShellRoot {
             case 11:
                 if (be.workspaceStopping || !root.find(ui,"agentSwitch-codesphere").checked)
                     return root.fail("cancel changed workspace state")
+                be.launchWeb("console")
+                stage++
+                break
+            case 12:
+                if (be.workspaceStarting) return
+                if (be.workspaceFailed || be.lastError) return root.fail("successful launch reported an error")
                 console.log("HANDOFF PASS")
                 Qt.quit()
                 break

@@ -33,7 +33,13 @@ case "$1" in
       echo '{"time":100,"memory":{"total":100,"available":60},"gpu":{"busy":31,"watts":11.5},"instances":[{"id":"test","counters":{"ttft_sum":0.5,"ttft_count":2,"kv_fraction":0.25}}]}'
     else echo '{"time":99,"memory":{"total":100,"available":60},"instances":[]}'; fi ;;
   agents) echo '[{"id":"codesphere","name":"Raytone AI","supported":true,"web_only":true}]' ;;
-  agent-web) sleep 0.4; exit 1 ;;
+  agent-web)
+    echo 'Browser diagnostic' >&2
+    sleep 0.4
+    if [[ "$2" == codesphere ]]; then
+      echo 'raytone-models: Workspace unavailable' >&2
+      exit 1
+    fi ;;
   workspace-stop) touch "$dir/unexpected-stop"; exit 1 ;;
   update) echo '{}' ;;
   start) echo 'Unexpected generic start' >&2; exit 1 ;;

@@ -304,7 +304,6 @@ Item {
             manageWorkspace(false, id)
             return
         }
-        // Keep stderr for launch failures without blocking unrelated actions.
         lastError = ""
         webProc.command = [root.cli, "agent-web", id]
         webProc.running = true
@@ -535,6 +534,12 @@ Item {
         }
     }
     Process { id: openProc }
+    // Browsers also write diagnostics to stderr on successful launches.
+    function reportWebExit(exitCode, text) {
+        if (exitCode === 0) return
+        const message = text.trim().split("\n").pop().replace(/^raytone-models: /, "")
+        lastError = message ? I18n.tr(message) : I18n.tr("That did not work (exit %1)", exitCode)
+    }
     // A cold cluster start may take a while. Other web launchers remain independent.
     Process {
         id: workspaceProc
@@ -542,25 +547,17 @@ Item {
         property string agentId: "codesphere"
         command: stopping ? [root.cli, agentId === "console" ? "console-stop" : "workspace-stop", "--confirm"]
                           : [root.cli, "agent-web", agentId]
-        stderr: StdioCollector {
-            waitForEnd: true
-            onStreamFinished: {
-                const message = String(text).trim().split("\n").pop().replace(/^raytone-models: /, "")
-                if (message) root.lastError = I18n.tr(message)
-            }
-        }
+        stderr: StdioCollector { id: workspaceError; waitForEnd: true }
         onExited: function(exitCode) {
             root.workspaceFailed = !stopping && exitCode !== 0
             if (!agentsProc.running) agentsProc.running = true
-            if (exitCode !== 0 && !root.lastError)
-                root.lastError = I18n.tr("That did not work (exit %1)", exitCode)
+            root.reportWebExit(exitCode, workspaceError.text)
         }
     }
     Process {
         id: webProc
-        stderr: StdioCollector { waitForEnd: true; onStreamFinished: if (String(text).trim()) root.lastError = String(text).trim().split("
-").pop() }
-        onExited: function(exitCode) { if (exitCode !== 0 && !root.lastError) root.lastError = I18n.tr("That did not work (exit %1)", exitCode) }
+        stderr: StdioCollector { id: webError; waitForEnd: true }
+        onExited: code => root.reportWebExit(code, webError.text)
     }
     Process {
         id: copyProc

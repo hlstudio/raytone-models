@@ -106,7 +106,7 @@ def run_helper(helper, *args):
         raise SystemExit(" ".join(detail.splitlines())[:512] or "Cannot check the local K3s service.") from None
 
 
-def ensure_ready(helper, timeout=120, *, console=False):
+def ensure_ready(helper, timeout=300, *, console=False):
     state = status()
     if state in ("unknown", "deactivating", "residual"):
         raise SystemExit("Check the local K3s service before opening this page.")
