@@ -23,7 +23,8 @@ echo "$@" >> {self.log}
 while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
 """)
         fake.chmod(0o755)
-        self.env = dict(os.environ, RAYTONE_DOCKER=str(fake), RAYTONE_SUDO="", RAYTONE_ENGINES_FILE=str(self.engines))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RAYTONE_")}
+        self.env = dict(env, RAYTONE_DOCKER=str(fake), RAYTONE_SUDO="", RAYTONE_ENGINES_FILE=str(self.engines))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -36,8 +37,9 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         r = self.run_script("comfyui")
         self.assertEqual(r.returncode, 0, r.stderr)
         log = self.log.read_text()
-        self.assertIn(f"-t raytone/comfyui:local {ROOT}/engines/comfyui", log)
-        # From Codex's review of PR #5: the ID comes from this build, not from the shared tag
+        # every engine build names its Dockerfile explicitly; only the RAYTONE_* overrides add args
+        self.assertIn(f"-f {ROOT}/engines/comfyui/Dockerfile -t raytone/comfyui:local {ROOT}/engines/comfyui", log)
+        self.assertNotIn("--build-arg", log)
         self.assertIn("--iidfile", log)
         self.assertNotIn("image inspect", log)
         d = json.loads(self.engines.read_text())
@@ -72,6 +74,8 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         self.assertEqual(r.returncode, 0, r.stderr)
         log = self.log.read_text()
         self.assertIn(f"-f {ROOT}/engines/scene-cpu/Dockerfile.amd64 -t raytone/scene-cpu-amd64:local {ROOT}/engines/scene-cpu", log)
+        # no RAYTONE_* override: the Dockerfile's own defaults (official sources) are used
+        self.assertNotIn("--build-arg", log)
         rec = json.loads(self.engines.read_text())["scene-cpu-amd64"]
         self.assertEqual((rec["platform"], rec["cpu_arch"], rec["image"]),
                          ("amd-gfx1151", "amd64", f"raytone/scene-cpu-amd64@{ID}"))
@@ -79,7 +83,8 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         env = dict(self.env, RAYTONE_ENGINE_BASE="mirror.example/library/python:3.12-slim",
                    RAYTONE_APT_MIRROR="https://mirror.example/debian",
                    RAYTONE_PYPI_INDEX="https://mirror.example/pypi/simple",
-                   RAYTONE_PYTORCH_INDEX="https://mirror.example/pytorch/cpu")
+                   RAYTONE_PYTORCH_INDEX="https://mirror.example/pytorch/cpu",
+                   RAYTONE_PYTORCH_FIND_LINKS="https://mirror.example/pytorch-wheels/cpu/")
         r = subprocess.run([str(ROOT / "scripts" / "build-engine"), "scene-cpu-amd64"], env=env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -88,6 +93,17 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         self.assertIn("--build-arg APT_MIRROR=https://mirror.example/debian", log)
         self.assertIn("--build-arg PYPI_INDEX=https://mirror.example/pypi/simple", log)
         self.assertIn("--build-arg PYTORCH_INDEX=https://mirror.example/pytorch/cpu", log)
+        self.assertIn("--build-arg PYTORCH_FIND_LINKS=https://mirror.example/pytorch-wheels/cpu/", log)
+        self.assertLess(log.index("--build-arg ENGINE_BASE"), log.index("-f "))   # args precede the Dockerfile
+
+    def test_amd_engine_built_from_an_explicit_directory_uses_its_plain_dockerfile(self):
+        d = pathlib.Path(self.tmp.name) / "ctx"
+        d.mkdir()
+        (d / "Dockerfile").write_text("FROM x\n")
+        (d / "Dockerfile.amd64").write_text("FROM y\n")
+        r = self.run_script("scene-cpu-amd64", str(d))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-f {d}/Dockerfile -t raytone/scene-cpu-amd64:local {d}", self.log.read_text())
 
     def test_names_follow_the_spec(self):
         # From Codex's review of PR #13: a name the spec refuses must not build

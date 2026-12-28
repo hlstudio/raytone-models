@@ -90,15 +90,30 @@ class AmdSceneCpuDockerfileTests(unittest.TestCase):
         live = "\n".join(l for l in text.splitlines() if not l.strip().startswith("#"))
         self.assertNotIn("raytone/funasr", live)
         self.assertNotIn("FROM raytone/", live)
-        self.assertIn("/opt/asr/bin/python", text)
-        self.assertIn("torch==2.6.0", text)
-        self.assertIn("funasr==1.2.6", text)
+        self.assertIn("/opt/asr/bin/python", live)
+        self.assertIn("torch==2.6.0", live)
+        self.assertIn("funasr==1.2.6", live)
+        self.assertIn("torchaudio==2.6.0", live)
         self.assertIn("download.pytorch.org/whl/cpu", text)
-        self.assertIn("--find-links \"$PYTORCH_FIND_LINKS\"", text)
-        self.assertIn("--extra-index-url \"$PYPI_INDEX\"", text)
-        self.assertIn("--network=none", text)
-        self.assertIn("-m unittest -v test_server", text)
-        self.assertIn("org.raytone.models.engine=scene-cpu", text)
+        self.assertIn("--find-links \"$PYTORCH_FIND_LINKS\"", live)
+        self.assertIn("--extra-index-url \"$PYPI_INDEX\"", live)
+        # bootstrap tools and the server stack are pinned (validated versions) and use PYPI_INDEX
+        self.assertIn('--index-url "$PYPI_INDEX" "pip==26.3.1" "setuptools==84.2.1" "wheel==0.48.0"', live)
+        self.assertNotIn("--upgrade pip", live)
+        for pin in ('"flask==3.1.3"', '"waitress==3.0.2"', '"soundfile==0.14.0"', '"scipy==1.17.1"',
+                    '"pyyaml==6.0.5"', '"numpy==1.26.4"'):
+            self.assertIn(pin, live)
+        # every pip install names its index explicitly (no implicit pypi.org with a mirror configured)
+        installs = [l for l in live.splitlines() if "/opt/asr/bin/pip install" in l]
+        self.assertEqual(len(installs), 6)
+        for line in installs:
+            self.assertTrue(any(opt in line for opt in ("--index-url", "--no-index")), line)
+        # an APT_MIRROR that did not match the base image's sources must fail, not be ignored
+        self.assertIn('grep -qF "$APT_MIRROR" /etc/apt/sources.list.d/debian.sources', live)
+        self.assertIn("APT_MIRROR did not replace", live)
+        self.assertIn("--network=none", live)
+        self.assertIn("-m unittest -v test_server", live)
+        self.assertIn("org.raytone.models.engine=scene-cpu", live)
 
 
 if __name__ == "__main__":
