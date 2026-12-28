@@ -280,7 +280,7 @@ ColumnLayout {
         ScrollBar.vertical: RScrollBar {}
         ColumnLayout {
             id: body
-            readonly property int cardColumns: scroll.width >= 802 ? 5 : scroll.width >= 512 ? 3 : 2
+            readonly property int cardColumns: scroll.width >= 802 ? 4 : 2
             width: Math.floor(scroll.width / cardColumns) * cardColumns - 12
             spacing: 16
             StudioCover {
@@ -526,6 +526,8 @@ ColumnLayout {
                         required property var modelData
                         required property int index
                         objectName: "scene-" + modelData.id
+                        // Keep the full scene list for icon indices and mobile control.
+                        visible: modelData.id !== "all"
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         Layout.preferredWidth: 1

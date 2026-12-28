@@ -22,8 +22,24 @@ def check(view):
     def find(name):
         return next(item for item in visible(view.contentItem()) if item.objectName() == name)
 
-    tile = find('scene-all')
-    switch = find('sceneSwitch-all')
+    scenes = ('daily', 'code', 'media', 'kb')
+    tiles = [find('scene-' + scene) for scene in scenes]
+    assert not any(item.objectName() in ('scene-all', 'sceneSwitch-all')
+                   for item in visible(view.contentItem()))
+    assert len({item.y() for item in tiles}) == 1
+    assert len({item.width() for item in tiles}) == 1
+    view.resize(820, 760)
+    QTest.qWait(250)
+    assert tiles[0].y() == tiles[1].y() < tiles[2].y() == tiles[3].y()
+    view.resize(1200, 760)
+    QTest.qWait(250)
+
+    # Mobile can still preview the hidden scene. Exercise desktop controls on a visible one.
+    reply = main.mobileRequest({'op': 'page', 'page': 'recipes', 'scenePreview': 'all'}).toVariant()
+    assert reply['scenePreview'] == 'all'
+    main.property('backend').selectProfile('daily')
+    tile = find('scene-daily')
+    switch = find('sceneSwitch-daily')
 
     def state():
         return main.mobileRequest({'op': 'state'}).toVariant()['sceneLoad']
@@ -33,7 +49,7 @@ def check(view):
         QTest.mouseClick(view, Qt.LeftButton, Qt.NoModifier, center)
         QTest.qWait(180)
 
-    for scene in ('daily', 'code', 'media', 'kb', 'all'):
+    for scene in scenes:
         click(find('scene-' + scene))
         assert find('sceneDetails').property('sceneId') == scene
         assert main.mobileRequest({'op': 'state'}).toVariant()['scenePreview'] == scene
@@ -68,7 +84,7 @@ def check(view):
     assert state() is None and switch.property('checked')
     click(switch)
     load = state()
-    assert load['id'] == 'all' and load['stop'] and load['stopping']
+    assert load['id'] == 'daily' and load['stop'] and load['stopping']
     items = list(visible(view.contentItem()))
     assert sum(item.property('text') == '关闭中' for item in items) == 2
     assert any(item.property('text') == '关闭中' for item in visible(tile))
