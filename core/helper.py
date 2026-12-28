@@ -287,11 +287,16 @@ def device_holders(devices, proc_root="/proc", *, exclude=()):
             try:
                 target = os.readlink(fd)
             except FileNotFoundError:
-                # the descriptor was closed meanwhile (the link itself is gone); if the link
-                # still exists but cannot be read, the scan is inconclusive
-                if fd.exists():
-                    raise HelperError(f"cannot read fd link {fd} to verify device holders") from None
-                continue
+                # Only the link ITSELF disappearing (lstat ENOENT, never following the link)
+                # proves the descriptor was closed meanwhile; a link that still exists but
+                # cannot be read makes the scan inconclusive.
+                try:
+                    os.lstat(fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
+                raise HelperError(f"cannot read fd link {fd} to verify device holders") from None
             except OSError as e:
                 if d.exists():
                     raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None

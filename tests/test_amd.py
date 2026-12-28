@@ -538,6 +538,19 @@ class AmdHelperTests(unittest.TestCase):
         with self.assertRaises(helper.HelperError):
             helper.external_gpu_users(self.proc / "missing")
 
+    def test_fd_link_gone_is_skipped_but_unreadable_link_refuses(self):
+        self.fake_proc(30, "worker", ["worker"], fds=[str(self.kfd)])
+
+        def vanished(fd):
+            os.unlink(fd)              # the descriptor closed between listing and readlink
+            raise FileNotFoundError(fd)
+        with patch.object(helper.os, "readlink", side_effect=vanished):
+            self.assertEqual(helper.device_holders([str(self.kfd)], self.proc), [])
+        self.fake_proc(31, "worker2", ["worker2"], fds=[str(self.kfd)])
+        with patch.object(helper.os, "readlink", side_effect=FileNotFoundError("boom")):
+            with self.assertRaisesRegex(helper.HelperError, "cannot read fd link"):
+                helper.device_holders([str(self.kfd)], self.proc)
+
     def test_device_holders_match_only_the_selected_nodes(self):
         self.fake_proc(20, "strata-host", ["strata-host"], fds=[str(self.kfd), "/dev/null"])
         self.fake_proc(21, "python3", ["python3", "x.py"], fds=["/dev/dri/renderD129"])
