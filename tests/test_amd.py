@@ -404,6 +404,8 @@ class AmdHelperTests(unittest.TestCase):
         self.calls.clear()
         old = helper._acquire_run_lock(self.run_lock, "qwen38-27b")
         helper._RUN_LOCK_FDS.append(old)
+        # the old engine's container is alive: its process holds the render node
+        self.fake_proc(800, "raytone-engine", ["docker", "run"], fds=[str(self.render)])
 
         def systemctl(args):
             self.calls.append(args)
@@ -411,13 +413,24 @@ class AmdHelperTests(unittest.TestCase):
                 helper._RUN_LOCK_FDS.append(helper._acquire_run_lock(self.run_lock, "qwen38-27b"))
 
         def sleep(_):
-            # the old unit exits after `systemctl stop` and releases its lock
+            # `systemctl stop` ends the old unit: its process exits, releasing the device and lock
             old.close()
             helper._RUN_LOCK_FDS.remove(old)
+            shutil.rmtree(self.proc / "800")
         self.start(amd_gpu_spec(), systemctl=systemctl, run_wait=1.0, sleep=sleep)
         self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"],
                                       ["start", "raytone-engine@qwen38-27b.service"]])
         self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+
+    def test_replacement_that_never_releases_the_device_is_refused(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        self.calls.clear()
+        old = helper._acquire_run_lock(self.run_lock, "qwen38-27b")
+        helper._RUN_LOCK_FDS.append(old)
+        with self.assertRaisesRegex(helper.HelperError, "did not release the GPU"):
+            self.start(amd_gpu_spec(), run_wait=0.05, sleep=lambda s: None)
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
 
     def test_unreadable_cmdline_fd_table_or_fd_link_refuses(self):
         self.write_handoff()
@@ -438,18 +451,27 @@ class AmdHelperTests(unittest.TestCase):
 
     def test_run_lock_is_tagged_and_survives_exec(self):
         import sys
-        code = ("import fcntl, os, sys\n"
-                "f = open(sys.argv[1], 'a+')\n"
-                "fcntl.flock(f, fcntl.LOCK_EX)\n"
-                "f.seek(0); f.truncate(); f.write('qwen38-27b'); f.flush()\n"
-                "os.set_inheritable(f.fileno(), True)\n"
-                "os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(30)'])\n")
-        child = subprocess.Popen([sys.executable, "-c", code, str(self.run_lock)])
+        import core
+        root = str(pathlib.Path(core.__file__).resolve().parents[1])
+        code = ("import os, sys\n"
+                "sys.path.insert(0, sys.argv[2])\n"
+                "from core import helper\n"
+                "f = helper._acquire_run_lock(sys.argv[1], 'qwen38-27b')\n"
+                "os.execv(sys.executable, [sys.executable, '-c', 'import time; time.sleep(30)', 'exec-marked'])\n")
+        child = subprocess.Popen([sys.executable, "-c", code, str(self.run_lock), root])
         try:
-            for _ in range(100):
-                if helper._run_lock_info(self.run_lock) == "qwen38-27b":
-                    break
+            # wait for the child to have EXECed the marker program while still holding the lock
+            executed = False
+            for _ in range(200):
+                cmd = pathlib.Path(f"/proc/{child.pid}/cmdline")
+                try:
+                    if b"\x00exec-marked" in cmd.read_bytes():
+                        executed = True
+                        break
+                except OSError:
+                    pass
                 __import__("time").sleep(0.02)
+            self.assertTrue(executed, "child never reached the exec'd program")
             self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
             self.assertIsNone(helper._run_lock_info(self.run_lock.parent / "absent.lock"))
             self.write_handoff()

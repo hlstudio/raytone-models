@@ -287,7 +287,11 @@ def device_holders(devices, proc_root="/proc", *, exclude=()):
             try:
                 target = os.readlink(fd)
             except FileNotFoundError:
-                continue                   # the process closed the descriptor meanwhile
+                # the descriptor was closed meanwhile (the link itself is gone); if the link
+                # still exists but cannot be read, the scan is inconclusive
+                if fd.exists():
+                    raise HelperError(f"cannot read fd link {fd} to verify device holders") from None
+                continue
             except OSError as e:
                 if d.exists():
                     raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
@@ -343,41 +347,73 @@ def gpu_lock(path=GPU_LOCK):
         yield f
 
 
-def _run_lock_info(path):
-    """None when the run lock is free, else the instance id recorded in it (or "unknown")."""
+def _handshake_path(run_lock_path):
+    return pathlib.Path(str(run_lock_path) + ".handshake")
+
+
+def _handshake(path):
+    """Short critical section shared by run_argv (flock run lock + write its id label) and
+    start()/observers (test the run lock + read the label).  Without it an observer could see
+    a lock just taken by B while the label file still says A, or the reverse.  It is never held
+    while waiting for another lock, so it cannot deadlock with gpu.lock."""
     p = pathlib.Path(path)
-    if not p.exists():
-        return None
-    with open(p, "a+") as f:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return open(p, "a+")
+
+
+@contextlib.contextmanager
+def _handshake_locked(run_lock_path):
+    with _handshake(_handshake_path(run_lock_path)) as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass                           # held: read who holds it
-        else:
+            yield
+        finally:
             fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _run_lock_info(path):
+    """None when the run lock is free, else the instance id recorded in it (or "unknown").
+    The flock test and the label read happen under the handshake lock of the lock path."""
+    p = pathlib.Path(path)
+    with _handshake_locked(p):
+        if not p.exists():
             return None
-    try:
-        return p.read_text(encoding="utf-8", errors="replace").strip() or "unknown"
-    except OSError:
-        return "unknown"
+        with open(p, "a+") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass                       # held: read who holds it
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                return None
+        try:
+            return p.read_text(encoding="utf-8", errors="replace").strip() or "unknown"
+        except OSError:
+            return "unknown"
 
 
 def _acquire_run_lock(path, instance_id):
     """Take gpu-run.lock for the life of this process (kept inheritable across execvp) and write
-    the instance id into it, so a waiting start() knows which ExecStart took the lock."""
+    the instance id into it, so a waiting start() knows which ExecStart took the lock.  Lock and
+    label are one atomic step under the handshake lock."""
     p = pathlib.Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    f = open(p, "a+")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        f.close()
-        raise HelperError("a raytone-models GPU engine is already running") from None
-    f.seek(0)
-    f.truncate()
-    f.write(instance_id)
-    f.flush()
-    os.set_inheritable(f.fileno(), True)
+    with _handshake_locked(p):
+        f = open(p, "a+")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.close()
+            raise HelperError("a raytone-models GPU engine is already running") from None
+        try:
+            f.seek(0)
+            f.truncate()
+            f.write(instance_id)
+            f.flush()
+        except OSError:
+            f.close()
+            raise
+        os.set_inheritable(f.fileno(), True)
     return f
 
 
@@ -441,8 +477,7 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             if holder is not None:
                 if holder != s.id:
                     raise HelperError(f"a raytone-models GPU engine is already running ({holder})")
-                # the same instance may be replaced: stop the old unit and wait for its
-                # ExecStart (docker run) to release the run lock before starting the new one
+                # the same instance may be replaced: a running same-id engine is stopped first
                 replacing = holder
         user, groups = engine_user(plat) if (plat is not None and plat.is_amd_host) else engine_user()
         try:
@@ -450,10 +485,6 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
                                    kfd_node=kfd_node)
         except platform_mod.PlatformError as e:
             raise HelperError(str(e)) from None
-        if amd_gpu:
-            _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
-                              proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
-                              kfd_node=kfd_node)
         registered = _registered(run_dir)
         for other_id, other in registered.items():
             if other_id == s.id:
@@ -461,7 +492,25 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             if other.port == s.port:
                 raise HelperError(f"port {s.port} is used by {other_id}")
             if other.served_name == s.served_name:
-                raise HelperError(f"{s.served_name} is already served by {other_id}")
+                raise HelperError(f"{other.served_name} is already served by {other_id}")
+        unit = f"raytone-engine@{s.id}.service"
+        stopped_old = False
+        if amd_gpu and replacing is not None:
+            # the running same-id engine's container holds /dev/kfd and the render node until it
+            # has exited: stop it and wait for its ExecStart to release the run lock before the
+            # device-holder check below
+            systemctl(["stop", unit])
+            stopped_old = True
+            if run_wait > 0:
+                deadline = time.monotonic() + run_wait
+                while _run_lock_info(run_lock_path) is not None:
+                    if time.monotonic() >= deadline:
+                        raise HelperError(f"the previous {s.id} did not release the GPU within {run_wait:g}s")
+                    sleep(0.05)
+        if amd_gpu:
+            _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
+                              proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
+                              kfd_node=kfd_node)
         (uid, gid), _ = user, groups
         pathlib.Path(cache).mkdir(parents=True, exist_ok=True, mode=0o711)
         mine = pathlib.Path(cache) / s.id
@@ -473,16 +522,9 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
                 d = mine / sub
                 d.mkdir(exist_ok=True, mode=0o700)
                 chown(d, uid, gid)
-        unit = f"raytone-engine@{s.id}.service"
-        if s.id in registered:
+        if s.id in registered and not stopped_old:
             # `systemctl start` leaves a running unit as it is: stop the old instance first
             systemctl(["stop", unit])
-        if replacing is not None and run_wait > 0:
-            deadline = time.monotonic() + run_wait
-            while _run_lock_info(run_lock_path) is not None:
-                if time.monotonic() >= deadline:
-                    raise HelperError(f"the previous {s.id} did not release the GPU within {run_wait:g}s")
-                sleep(0.05)
         entry = _registry(run_dir) / f"{s.id}.json"
         _write(entry, s.to_json())
         try:
