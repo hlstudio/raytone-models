@@ -88,6 +88,12 @@ class SystemFilesTests(unittest.TestCase):
             self.assertIn(needle, pkg)
         self.assertTrue((ROOT / "engines/comfyui/Dockerfile").exists())
 
+    def test_new_core_modules_are_installed_by_the_package(self):
+        # the platform gates ship with the rest of core/: the package installs core/*.py wholesale
+        pkg = (ROOT / "packaging/PKGBUILD").read_text()
+        self.assertIn('"$src"/core/*.py "$lib/core/"', pkg)
+        self.assertTrue((ROOT / "core/platform.py").is_file())
+
     def test_polkit_allows_the_helper_only(self):
         policy = (ROOT / "polkit/org.raytone.models.policy").read_text()
         self.assertIn(f'<annotate key="org.freedesktop.policykit.exec.path">{HELPER}</annotate>', policy)

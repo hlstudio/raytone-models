@@ -9,7 +9,11 @@ import tempfile
 import unittest
 
 from core import helper
+from core import platform as platform_mod
 from tests.test_spec import DIGEST, H3, SNAPSHOT, comfyui, good
+
+# legacy tests describe the NVIDIA/Thor delivery; pin the probe so they do not read the host
+NVIDIA = platform_mod.Platform(platform_mod.PROFILE_NVIDIA, "aarch64", vendor="nvidia")
 
 
 class HelperTests(unittest.TestCase):
@@ -23,8 +27,9 @@ class HelperTests(unittest.TestCase):
         self.calls = []
         self.chowned = []
         self.paths = dict(store=self.store, run_dir=self.run, cache=self.cache, systemctl=self.calls.append,
-                          engine_user=lambda: ((961, 961), (983, 987)), local_images=lambda: self.built,
-                          chown=lambda p, uid, gid: self.chowned.append((pathlib.Path(p).name, uid, gid)))
+                          engine_user=lambda platform=None: ((961, 961), (983, 987)), local_images=lambda: self.built,
+                          chown=lambda p, uid, gid: self.chowned.append((pathlib.Path(p).name, uid, gid)),
+                          platform_probe=lambda: NVIDIA, policy_loader=lambda: platform_mod.Policy())
 
     def tearDown(self):
         self.tmp.cleanup()

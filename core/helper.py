@@ -13,6 +13,8 @@ Engine requests must pass spec.load(), re-checked at every step, with the model 
 inside the store: a user who can start engines cannot turn that into root on the host.
 """
 import argparse
+import contextlib
+import dataclasses
 import fcntl
 import grp
 import json
@@ -20,6 +22,7 @@ import os
 import pathlib
 import pwd
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -27,7 +30,7 @@ import syslog
 import tempfile
 import time
 
-from . import console, engines, spec as spec_mod, workspace
+from . import console, engines, platform as platform_mod, spec as spec_mod, workspace
 
 CONFIG = pathlib.Path("/etc/raytone-models/helper.json")   # {"store": "/home/USER/.local/share/raytone/hf"}
 LOCAL_ENGINES = pathlib.Path("/etc/raytone-models/engines.json")   # written by build-engine, as root
@@ -36,6 +39,10 @@ CACHE = pathlib.Path("/var/cache/raytone-models")
 ENGINE_USER = "raytone-engine"                 # created by the package (sysusers.d)
 ENGINE_GROUPS = ("video", "render")            # /dev/nvmap and /dev/dri on the Thor
 STORE_ROOT = "/var/lib/raytone-models/"
+# AMD gfx1151: the handoff window and the host lock that serialises check -> register -> start.
+# The lock orders raytone-models' own operations; it cannot constrain an external scheduler.
+HANDOFF_PATH = pathlib.Path("/etc/raytone-models/gpu-handoff.json")
+GPU_LOCK = pathlib.Path("/run/raytone-models/gpu.lock")
 
 
 class HelperError(RuntimeError):
@@ -46,8 +53,12 @@ def _systemctl(args):
     subprocess.run(["systemctl", *args], check=True)
 
 
-def _engine_user():
+def _engine_user(platform=None):
     pw = pwd.getpwnam(ENGINE_USER)
+    if platform is not None and platform.is_amd:
+        # gfx1151 device nodes are 0666 on the certified host: no named groups are needed,
+        # and an AMD host without video/render groups must not fail here.
+        return (pw.pw_uid, pw.pw_gid), ()
     groups = tuple(g.gr_gid for g in (grp.getgrnam(n) for n in ENGINE_GROUPS))
     return (pw.pw_uid, pw.pw_gid), groups
 
@@ -65,10 +76,151 @@ def local_images(path=LOCAL_ENGINES, *, lstat=os.lstat):
             if isinstance(e, dict) and spec_mod.is_local(e.get("image"))}
 
 
-def _check_image(s, local_images):
+def _check_image(s, local_images, *, platform=None, inspect=None):
     # a local engine runs by its bare image ID: only the ID built and recorded here may run
     if spec_mod.is_local(s.image) and local_images().get(s.image.split("@", 1)[0]) != s.image:
         raise HelperError(f"{s.image} is not the image built on this machine (raytone-models-build-engine)")
+    if platform is not None and platform.is_amd:
+        # AMD runs only images built and recorded on this machine; their ID is inspected with
+        # docker and must be exactly the recorded one, linux/amd64. No pull, no name trust.
+        if not spec_mod.is_local(s.image):
+            raise HelperError(f"{s.image}: AMD engines must be images built and recorded on this machine")
+        image_id = s.image.split("@", 1)[1]
+        inspect = inspect or platform_mod.inspect_image
+        try:
+            info = inspect(image_id)
+        except platform_mod.PlatformError as e:
+            raise HelperError(str(e)) from None
+        if info.image_id != image_id:
+            raise HelperError(f"{image_id}: docker reports {info.image_id}")
+        if info.os != "linux" or info.architecture != "amd64":
+            raise HelperError(f"{image_id} is {info.os}/{info.architecture}, not linux/amd64")
+        return info
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class Handoff:
+    host: str
+    pci_bdf: str
+    confirmed_by: str
+    expires: int
+
+
+def load_handoff(path=HANDOFF_PATH, *, lstat=os.lstat):
+    """The GPU handoff window: a root-owned JSON record naming this host, its PCI function, who
+    confirmed the window and until when (epoch seconds). Anything else means no window."""
+    p = pathlib.Path(path)
+    try:
+        st = lstat(p)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    host, bdf = data.get("host"), data.get("pci_bdf")
+    by, expires = data.get("confirmed_by"), data.get("expires")
+    if not (isinstance(host, str) and host and isinstance(bdf, str) and bdf
+            and isinstance(by, str) and by.strip()
+            and isinstance(expires, int) and not isinstance(expires, bool)):
+        return None
+    return Handoff(host, bdf, by.strip(), expires)
+
+
+def _proc_identity(pid_dir):
+    try:
+        raw = (pid_dir / "cmdline").read_bytes()
+    except OSError:
+        return None
+    tokens = [t.decode("utf-8", "replace") for t in raw.split(b"\0") if t]
+    if not tokens:
+        return None
+    try:
+        comm = (pid_dir / "comm").read_text(errors="replace").strip()
+    except OSError:
+        comm = ""
+    return comm, tokens
+
+
+def _gpu_work_kind(comm, tokens):
+    """strata / gpuworks-agent from the process name and its first module tokens only: model
+    paths and data arguments are never inspected, so a file named strata* is not a match."""
+    low_comm = (comm or "").lower()
+    argv0 = tokens[0].lower()
+    base0 = os.path.basename(argv0)
+    if base0.startswith("strata") or "/strata/" in argv0 or low_comm.startswith("strata"):
+        return "strata"
+    if base0.startswith("gpuworks-agent") or low_comm.startswith("gpuworks-agent"):
+        return "gpuworks-agent"
+    if "python" in base0:
+        for t in tokens[1:4]:
+            low = t.lower()
+            if low.startswith(("strata_", "strata.", "strata-")):
+                return "strata"
+            if low.startswith("gpuworks"):
+                return "gpuworks-agent"
+    return None
+
+
+def external_gpu_users(proc_root="/proc", *, exclude=()):
+    """Processes outside raytone-models that may hold or schedule the GPU: the Strata server
+    (which has no knowledge of rm) and the gpuworks agent (which may be placing work here).
+    A running agent is a fail-closed signal; its absence is not a handoff."""
+    proc_root = pathlib.Path(proc_root)
+    skip = {os.getpid(), *exclude}
+    try:
+        entries = sorted(proc_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    out = []
+    for d in entries:
+        if not d.name.isdigit() or int(d.name) in skip:
+            continue
+        ident = _proc_identity(d)
+        if ident is None:
+            continue
+        kind = _gpu_work_kind(*ident)
+        if kind:
+            out.append({"pid": int(d.name), "kind": kind, "comm": ident[0]})
+    return out
+
+
+def _check_gpu_window(platform, *, handoff_path=HANDOFF_PATH, hostname=None, now=None, proc_root="/proc",
+                      lstat=os.lstat):
+    handoff = load_handoff(handoff_path, lstat=lstat)
+    host = socket.gethostname() if hostname is None else hostname
+    now = time.time() if now is None else now
+    if handoff is None:
+        raise HelperError(f"no valid GPU handoff record at {handoff_path} "
+                          "(root-owned JSON: host, pci_bdf, confirmed_by, expires)")
+    if handoff.host != host:
+        raise HelperError(f"GPU handoff record is for {handoff.host}, not {host}")
+    if handoff.pci_bdf != platform.pci_bdf:
+        raise HelperError(f"GPU handoff record is for {handoff.pci_bdf}, not {platform.pci_bdf}")
+    if handoff.expires <= now:
+        raise HelperError("the GPU handoff record has expired")
+    users = external_gpu_users(proc_root)
+    if users:
+        raise HelperError("external GPU work is running: "
+                          + ", ".join(f"{u['kind']} pid {u['pid']}" for u in users))
+
+
+@contextlib.contextmanager
+def gpu_lock(path=GPU_LOCK):
+    """One raytone-models GPU gate/start at a time on this host."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HelperError("another raytone-models operation is using the GPU gate") from None
+        yield f
 
 
 def _registry(run_dir):
@@ -108,42 +260,62 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
+def _amd_gpu_engine(s, plat):
+    return plat is not None and plat.is_amd and s.engine not in spec_mod.SCENE_CPU
+
+
 def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, engine_user=_engine_user, chown=os.chown,
-          local_images=local_images):
+          local_images=local_images, platform_probe=platform_mod.detect, policy_loader=platform_mod.load_policy,
+          inspect=None, handoff_path=HANDOFF_PATH, lock_path=GPU_LOCK, handoff_lstat=os.lstat,
+          hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd"):
     s = _load(text)
+    plat = platform_probe()
+    policy = policy_loader()
     _check_model(s, store)
-    _check_image(s, local_images)
-    registered = _registered(run_dir)
-    for other_id, other in registered.items():
-        if other_id == s.id:
-            continue
-        if other.port == s.port:
-            raise HelperError(f"port {s.port} is used by {other_id}")
-        if other.served_name == s.served_name:
-            raise HelperError(f"{s.served_name} is already served by {other_id}")
-    (uid, gid), _ = engine_user()
-    pathlib.Path(cache).mkdir(parents=True, exist_ok=True, mode=0o711)
-    mine = pathlib.Path(cache) / s.id
-    mine.mkdir(exist_ok=True, mode=0o700)
-    os.chmod(mine, 0o700)
-    chown(mine, uid, gid)
-    if s.engine == "tensorfold-dsv41":
-        for sub in ("prepared", "sessions"):
-            d = mine / sub
-            d.mkdir(exist_ok=True, mode=0o700)
-            chown(d, uid, gid)
-    unit = f"raytone-engine@{s.id}.service"
-    if s.id in registered:
-        # `systemctl start` leaves a running unit as it is: stop the old instance first
-        systemctl(["stop", unit])
-    entry = _registry(run_dir) / f"{s.id}.json"
-    _write(entry, s.to_json())
-    try:
-        systemctl(["start", unit])
-    except subprocess.CalledProcessError as e:
-        entry.unlink(missing_ok=True)
-        raise HelperError(f"{unit} did not start ({e.returncode})") from None
-    return s
+    info = _check_image(s, local_images, platform=plat, inspect=inspect)
+    with contextlib.ExitStack() as stack:
+        if _amd_gpu_engine(s, plat):
+            stack.enter_context(gpu_lock(lock_path))
+        user, groups = engine_user(plat) if (plat is not None and plat.is_amd) else engine_user()
+        try:
+            platform_mod.authorize(s, platform=plat, policy=policy, image_info=info, user=user, groups=groups,
+                                   kfd_node=kfd_node)
+        except platform_mod.PlatformError as e:
+            raise HelperError(str(e)) from None
+        if _amd_gpu_engine(s, plat):
+            _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
+                              proc_root=proc_root, lstat=handoff_lstat)
+        registered = _registered(run_dir)
+        for other_id, other in registered.items():
+            if other_id == s.id:
+                continue
+            if other.port == s.port:
+                raise HelperError(f"port {s.port} is used by {other_id}")
+            if other.served_name == s.served_name:
+                raise HelperError(f"{s.served_name} is already served by {other_id}")
+        (uid, gid), _ = user, groups
+        pathlib.Path(cache).mkdir(parents=True, exist_ok=True, mode=0o711)
+        mine = pathlib.Path(cache) / s.id
+        mine.mkdir(exist_ok=True, mode=0o700)
+        os.chmod(mine, 0o700)
+        chown(mine, uid, gid)
+        if s.engine == "tensorfold-dsv41":
+            for sub in ("prepared", "sessions"):
+                d = mine / sub
+                d.mkdir(exist_ok=True, mode=0o700)
+                chown(d, uid, gid)
+        unit = f"raytone-engine@{s.id}.service"
+        if s.id in registered:
+            # `systemctl start` leaves a running unit as it is: stop the old instance first
+            systemctl(["stop", unit])
+        entry = _registry(run_dir) / f"{s.id}.json"
+        _write(entry, s.to_json())
+        try:
+            systemctl(["start", unit])
+        except subprocess.CalledProcessError as e:
+            entry.unlink(missing_ok=True)
+            raise HelperError(f"{unit} did not start ({e.returncode})") from None
+        return s
 
 
 def _check_id(instance_id):
@@ -164,7 +336,9 @@ def unregister(instance_id, *, run_dir=RUN_DIR, **_):
 
 
 def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None, engine_user=_engine_user,
-             local_images=local_images, **_):
+             local_images=local_images, platform_probe=platform_mod.detect,
+             policy_loader=platform_mod.load_policy, inspect=None, handoff_path=HANDOFF_PATH,
+             handoff_lstat=os.lstat, hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd", **_):
     _check_id(instance_id)
     try:
         text = (_registry(run_dir) / f"{instance_id}.json").read_text()
@@ -173,10 +347,23 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
     s = _load(text)
     if s.id != instance_id:
         raise HelperError("registry entry does not match its name")
+    # The ExecStart re-checks everything start() did: a unit restart or a stale registration
+    # cannot bypass the opt-in, the image identity, the platform or the handoff window.
+    plat = platform_probe()
+    policy = policy_loader()
     _check_model(s, store)
-    _check_image(s, local_images)
-    user, groups = engine_user()
-    return engines.docker_argv(s, store=str(store), cache=str(pathlib.Path(cache) / s.id), user=user, groups=groups)
+    info = _check_image(s, local_images, platform=plat, inspect=inspect)
+    user, groups = engine_user(plat) if (plat is not None and plat.is_amd) else engine_user()
+    try:
+        platform_mod.authorize(s, platform=plat, policy=policy, image_info=info, user=user, groups=groups,
+                               kfd_node=kfd_node)
+    except platform_mod.PlatformError as e:
+        raise HelperError(str(e)) from None
+    if _amd_gpu_engine(s, plat):
+        _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
+                          proc_root=proc_root, lstat=handoff_lstat)
+    return engines.docker_argv(s, store=str(store), cache=str(pathlib.Path(cache) / s.id), user=user,
+                               groups=groups, platform=plat)
 
 
 # On RaytoneOS K3s uses KillMode=process. Its container scopes survive a service stop,

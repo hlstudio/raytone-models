@@ -97,7 +97,9 @@ SCENE_CPU = frozenset({"sensevoice", "kokoro", "ppocr", "bge-reranker"})
 # environment variables it may receive.
 ENGINES = {
     # The CPU image takes a fixed adapter name and a read-only snapshot, no user flags.
-    **{name: {"images": ("raytone/scene-cpu",), "local": True, "args": {}, "env": {}}
+    # raytone/scene-cpu-amd64 is the x86_64 build delivered to AMD hosts; the two architectures
+    # are told apart by the helper's docker inspect, never by the repository name alone.
+    **{name: {"images": ("raytone/scene-cpu", "raytone/scene-cpu-amd64"), "local": True, "args": {}, "env": {}}
        for name in SCENE_CPU},
     "vllm": {
         # raytone/vllm-NAME: a vLLM image built on this machine (with a model's own patches, say)
@@ -198,7 +200,8 @@ ENGINES = {
     },
     # GGUF models; llama.cpp built on this machine with CUDA 13.0 for sm_110 (engines/llamacpp)
     "llamacpp": {
-        "images": ("raytone/llamacpp",),
+        # raytone/llamacpp-amd-gfx1151 is the x86_64 ROCm/HIP build for the gfx1151 delivery
+        "images": ("raytone/llamacpp", "raytone/llamacpp-amd-gfx1151"),
         "local": True,
         "requires": ("model-file",),
         "args": {
