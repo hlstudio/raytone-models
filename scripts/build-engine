@@ -6,16 +6,31 @@
 set -euo pipefail
 name=${1:?usage: build-engine NAME}
 here=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)   # also through /usr/bin/raytone-models-build-engine
-dir=${2:-$here/engines/$name}
-[[ $name =~ ^[a-z0-9][a-z0-9-]*$ && -f $dir/Dockerfile ]] || { echo "no Dockerfile for $name in $dir" >&2; exit 1; }
+if [ "$name" = scene-cpu-amd64 ]; then
+  # the x86_64 CPU delivery shares the Spark engine's context and adapter, with its own Dockerfile
+  # (an explicit DIR still means DIR/Dockerfile)
+  dir=${2:-$here/engines/scene-cpu}; dockerfile=$dir/Dockerfile.amd64
+  [ -z "${2:-}" ] || dockerfile=$dir/Dockerfile
+else
+  dir=${2:-$here/engines/$name}; dockerfile=$dir/Dockerfile
+fi
+[[ $name =~ ^[a-z0-9][a-z0-9-]*$ && -f $dockerfile ]] || { echo "no Dockerfile for $name in $dir" >&2; exit 1; }
 docker=${RAYTONE_DOCKER:-docker} sudo=${RAYTONE_SUDO-sudo}
+# RAYTONE_ENGINE_BASE: override the pinned base image name (e.g. a registry mirror) through the
+# Dockerfile's ENGINE_BASE build argument; empty means the Dockerfile's own pinned default.
+build_args=()
+[ -n "${RAYTONE_ENGINE_BASE:-}" ] && build_args+=(--build-arg "ENGINE_BASE=$RAYTONE_ENGINE_BASE")
+[ -n "${RAYTONE_APT_MIRROR:-}" ] && build_args+=(--build-arg "APT_MIRROR=$RAYTONE_APT_MIRROR")
+[ -n "${RAYTONE_PYPI_INDEX:-}" ] && build_args+=(--build-arg "PYPI_INDEX=$RAYTONE_PYPI_INDEX")
+[ -n "${RAYTONE_PYTORCH_INDEX:-}" ] && build_args+=(--build-arg "PYTORCH_INDEX=$RAYTONE_PYTORCH_INDEX")
+[ -n "${RAYTONE_PYTORCH_FIND_LINKS:-}" ] && build_args+=(--build-arg "PYTORCH_FIND_LINKS=$RAYTONE_PYTORCH_FIND_LINKS")
 file=${RAYTONE_ENGINES_FILE:-/etc/raytone-models/engines.json}
 # a directory of ours: root's docker writes the iidfile, and we can still remove it from here
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 tmp=$work/engines.json iid=$work/iid
 # the ID of this build (the tag may be moved by another build in the meantime)
-$sudo "$docker" build --iidfile "$iid" -t "raytone/$name:local" "$dir"
+$sudo "$docker" build --iidfile "$iid" "${build_args[@]}" -f "$dockerfile" -t "raytone/$name:local" "$dir"
 id=$(cat "$iid")
 [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "unexpected image ID: $id" >&2; exit 1; }
 # one writer of the engines file at a time

@@ -67,6 +67,28 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         r = self.run_script("comfyui")
         self.assertNotIn("platform", json.loads(self.engines.read_text())["comfyui"])
 
+    def test_scene_cpu_amd64_uses_its_own_dockerfile_and_base_override(self):
+        r = self.run_script("scene-cpu-amd64")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn(f"-f {ROOT}/engines/scene-cpu/Dockerfile.amd64 -t raytone/scene-cpu-amd64:local {ROOT}/engines/scene-cpu", log)
+        rec = json.loads(self.engines.read_text())["scene-cpu-amd64"]
+        self.assertEqual((rec["platform"], rec["cpu_arch"], rec["image"]),
+                         ("amd-gfx1151", "amd64", f"raytone/scene-cpu-amd64@{ID}"))
+        self.log.unlink()
+        env = dict(self.env, RAYTONE_ENGINE_BASE="mirror.example/library/python:3.12-slim",
+                   RAYTONE_APT_MIRROR="https://mirror.example/debian",
+                   RAYTONE_PYPI_INDEX="https://mirror.example/pypi/simple",
+                   RAYTONE_PYTORCH_INDEX="https://mirror.example/pytorch/cpu")
+        r = subprocess.run([str(ROOT / "scripts" / "build-engine"), "scene-cpu-amd64"], env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn("--build-arg ENGINE_BASE=mirror.example/library/python:3.12-slim", log)
+        self.assertIn("--build-arg APT_MIRROR=https://mirror.example/debian", log)
+        self.assertIn("--build-arg PYPI_INDEX=https://mirror.example/pypi/simple", log)
+        self.assertIn("--build-arg PYTORCH_INDEX=https://mirror.example/pytorch/cpu", log)
+
     def test_names_follow_the_spec(self):
         # From Codex's review of PR #13: a name the spec refuses must not build
         d = pathlib.Path(self.tmp.name) / "x"
