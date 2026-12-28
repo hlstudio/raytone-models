@@ -29,7 +29,8 @@ class HelperTests(unittest.TestCase):
         self.paths = dict(store=self.store, run_dir=self.run, cache=self.cache, systemctl=self.calls.append,
                           engine_user=lambda platform=None: ((961, 961), (983, 987)), local_images=lambda: self.built,
                           chown=lambda p, uid, gid: self.chowned.append((pathlib.Path(p).name, uid, gid)),
-                          platform_probe=lambda: NVIDIA, policy_loader=lambda: platform_mod.Policy())
+                          platform_probe=lambda: NVIDIA, policy_loader=lambda: platform_mod.Policy(),
+                          lock_path=t / "gpu.lock")
 
     def tearDown(self):
         self.tmp.cleanup()

@@ -6,6 +6,9 @@
     raytone-models-helper stop ID                           stop the unit, unregister
     raytone-models-helper run ID                            the unit's ExecStart: exec the docker run
     raytone-models-helper unregister ID                     the unit's ExecStopPost
+    raytone-models-helper watch ID --token T                the GPU permit supervisor unit
+    raytone-models-helper watch-ended ID T                  the supervisor unit's ExecStopPost
+    raytone-models-helper stop-retry ID T                   persistent stop fallback (detached)
 
 Users reach it through pkexec (polkit action org.raytone.models.manage), which clears the
 environment; the paths below are fixed here, never taken from arguments or the environment.
@@ -29,6 +32,7 @@ import sys
 import syslog
 import tempfile
 import time
+import uuid
 
 from . import console, engines, platform as platform_mod, spec as spec_mod, workspace
 
@@ -39,11 +43,11 @@ CACHE = pathlib.Path("/var/cache/raytone-models")
 ENGINE_USER = "raytone-engine"                 # created by the package (sysusers.d)
 ENGINE_GROUPS = ("video", "render")            # /dev/nvmap and /dev/dri on the Thor
 STORE_ROOT = "/var/lib/raytone-models/"
-# AMD gfx1151: the handoff window and the two-lock host protocol.  gpu.lock serialises the
-# check -> register -> start step; gpu-run.lock is taken by the unit's ExecStart (run_argv) and
-# inherited by the docker run process, so it is held for the engine's whole life.  start() does
-# not release gpu.lock until ExecStart has taken gpu-run.lock.  The locks order raytone-models'
-# own operations only; they cannot constrain an external scheduler.
+# AMD gfx1151: the GPU permit (schema 2 gpu-handoff.json) and the two-lock host protocol.
+# gpu.lock serialises the check -> register -> start step; gpu-run.lock is taken by the unit's
+# ExecStart (run_argv) and inherited by the docker run process, so it is held for the engine's
+# whole life.  start() does not release gpu.lock until ExecStart has taken gpu-run.lock.  The
+# locks order raytone-models' own operations only; they cannot constrain an external scheduler.
 HANDOFF_PATH = pathlib.Path("/etc/raytone-models/gpu-handoff.json")
 GPU_LOCK = pathlib.Path("/run/raytone-models/gpu.lock")
 GPU_RUN_LOCK = pathlib.Path("/run/raytone-models/gpu-run.lock")
@@ -127,31 +131,144 @@ def _check_image(s, local_images, *, platform=None, inspect=None, entries=None):
     return None
 
 
+HANDOFF_SCHEMA = 2
+HANDOFF_MODES = ("shared-probe", "exclusive")
+
+
+@dataclasses.dataclass(frozen=True)
+class ExternalIdentity:
+    """A process outside raytone-models that a shared-probe permit allows on the GPU: its pid,
+    kernel start time (guards against pid reuse), uid and executable path must all still match
+    when a GPU engine starts."""
+    kind: str
+    pid: int
+    starttime: int
+    uid: int
+    exe: str
+
+
+@dataclasses.dataclass(frozen=True)
+class HandoffProfile:
+    """What a GPU permit covers: one image, one model snapshot (and GGUF file), the arguments
+    with their upper bounds, the memory cap, the generation cap of the server (--n-predict) and
+    the runtime budgets the root supervisor enforces: GTT increment over the pre-start reading,
+    GTT free floor, host MemAvailable floor and the hard deadline from start.  An instance is
+    admitted only when it is the same image and snapshot and its arguments are no looser."""
+    image: str
+    snapshot: str
+    model_file: str
+    args: tuple                 # ((name, value), ...) sorted
+    memory_gib: int
+    max_tokens: int
+    gpu_budget_gib: int
+    gtt_free_floor_gib: int
+    mem_free_floor_gib: int
+    deadline_s: int
+
+
 @dataclasses.dataclass(frozen=True)
 class Handoff:
+    schema: int
+    mode: str                   # "shared-probe" or "exclusive"
     host: str
     pci_bdf: str
     confirmed_by: str
+    decision_ref: str
     expires: int
-    gw_drain: bool
-    strata_stopped: bool
+    profile_id: str
+    profile: HandoffProfile
+    external_identities: tuple  # ExternalIdentity, shared-probe only
+
+
+def _handoff_profile(raw):
+    if not isinstance(raw, dict):
+        return None
+    image, snapshot, model_file = raw.get("image"), raw.get("snapshot"), raw.get("model_file")
+    args, memory_gib, max_tokens = raw.get("args"), raw.get("memory_gib"), raw.get("max_tokens")
+    budget, gtt_floor = raw.get("gpu_budget_gib"), raw.get("gtt_free_floor_gib")
+    mem_floor, deadline = raw.get("mem_free_floor_gib"), raw.get("deadline_s")
+    for v in (image, snapshot):
+        if not (isinstance(v, str) and v.strip()):
+            return None
+    if not (isinstance(model_file, str) and model_file and "/" not in model_file and model_file not in (".", "..")):
+        return None
+    if not isinstance(args, dict):
+        return None
+    for k, v in args.items():
+        if not (isinstance(k, str) and k):
+            return None
+        if isinstance(v, bool) or isinstance(v, str):
+            continue
+        if isinstance(v, int) and not isinstance(v, bool):
+            continue
+        return None
+    for v in (memory_gib, max_tokens):
+        if not (isinstance(v, int) and not isinstance(v, bool) and v > 0):
+            return None
+    for v in (budget, deadline):
+        if not (isinstance(v, int) and not isinstance(v, bool) and v > 0):
+            return None
+    for v in (gtt_floor, mem_floor):
+        if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+            return None
+    return HandoffProfile(image, snapshot, model_file, tuple(sorted(args.items())), memory_gib, max_tokens,
+                          budget, gtt_floor, mem_floor, deadline)
+
+
+def _handoff_identity(raw):
+    """A permit-bound external GPU identity: kind "strata" (the GPU server processes that may run
+    on the GPU and hold the compute device) or kind "desktop" (display clients that may hold the
+    render node only)."""
+    if not isinstance(raw, dict) or raw.get("kind") not in ("strata", "desktop"):
+        return None
+    kind = raw["kind"]
+    pid, starttime, uid, exe = raw.get("pid"), raw.get("starttime"), raw.get("uid"), raw.get("exe")
+    for v in (pid, starttime, uid):
+        if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
+            return None
+    if not (pid > 0 and isinstance(exe, str) and exe.startswith("/")):
+        return None
+    return ExternalIdentity(kind, pid, starttime, uid, exe)
 
 
 def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
-    """The GPU handoff window: a root-owned JSON record naming this host, its PCI function, who
-    confirmed the window and until when (epoch seconds), and that the confirmer also drained the
-    gpuworks agent and stopped Strata for that window.  Anything else means no window."""
+    """The GPU permit: a root-owned JSON record (schema 2) naming this host, its PCI function, who
+    confirmed the permit and until when (epoch seconds), the decision it rests on, the one
+    profile it covers (image, model snapshot, file, argument bounds, memory and token caps) and,
+    for mode "shared-probe", the external Strata processes it allows to keep the GPU.  Anything
+    else means no permit."""
     data = platform_mod.read_root_json(path, opener=opener, fstat=fstat)
-    if not data:
+    if not data or data.get("schema") != HANDOFF_SCHEMA or isinstance(data.get("schema"), bool):
         return None
-    host, bdf = data.get("host"), data.get("pci_bdf")
-    by, expires = data.get("confirmed_by"), data.get("expires")
-    if not (isinstance(host, str) and host and isinstance(bdf, str) and bdf
-            and isinstance(by, str) and by.strip()
-            and isinstance(expires, int) and not isinstance(expires, bool)):
+    mode, host, bdf = data.get("mode"), data.get("host"), data.get("pci_bdf")
+    by, ref, pid = data.get("confirmed_by"), data.get("decision_ref"), data.get("profile_id")
+    expires = data.get("expires")
+    if mode not in HANDOFF_MODES:
         return None
-    return Handoff(host, bdf, by.strip(), expires,
-                   data.get("gw_drain") is True, data.get("strata_stopped") is True)
+    if not all(isinstance(v, str) and v.strip() for v in (host, bdf, by, ref, pid)):
+        return None
+    if not (isinstance(expires, int) and not isinstance(expires, bool)):
+        return None
+    profile = _handoff_profile(data.get("profile"))
+    if profile is None:
+        return None
+    raw_ids = data.get("external_identities", [])
+    if not isinstance(raw_ids, list):
+        return None
+    identities = []
+    for raw in raw_ids:
+        ident = _handoff_identity(raw)
+        if ident is None:
+            return None
+        identities.append(ident)
+    if len({i.pid for i in identities}) != len(identities):
+        return None
+    if mode == "exclusive" and identities:
+        return None
+    if mode == "shared-probe" and not identities:
+        return None
+    return Handoff(HANDOFF_SCHEMA, mode, host, bdf, by.strip(), ref.strip(), expires, pid.strip(), profile,
+                   tuple(identities))
 
 
 def _proc_identity(pid_dir):
@@ -255,11 +372,17 @@ def external_gpu_users(proc_root="/proc", *, exclude=()):
     return out
 
 
-def device_holders(devices, proc_root="/proc", *, exclude=()):
+def device_holders(devices, proc_root="/proc", *, exclude=(), allowed=None):
     """Processes that have one of the selected device nodes open.  Running as root the helper can
     read every /proc/<pid>/fd; a process whose fd table cannot be read (and that has not simply
-    exited) makes the scan inconclusive: raise instead of assuming no one holds the device."""
+    exited) makes the scan inconclusive: raise instead of assuming no one holds the device.
+
+    `allowed` maps a pid to the ExternalIdentity a shared-probe permit names for it.  Its pid is
+    not exempt: the fd table is scanned like any other, and when it does hold a selected node its
+    identity (start time, uid, executable) is verified again at that moment, so a pid reused or
+    exec'd between the process scan and the device scan is refused."""
     targets = {str(d) for d in devices if d}
+    allowed = dict(allowed or {})
     proc_root = pathlib.Path(proc_root)
     skip = {os.getpid(), *exclude}
     try:
@@ -302,6 +425,15 @@ def device_holders(devices, proc_root="/proc", *, exclude=()):
                     raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
                 continue
             if target in targets:
+                ident = allowed.get(int(d.name))
+                if ident is not None:
+                    seen = _proc_identity_now(d)
+                    if seen is None:
+                        break                  # the process exited meanwhile
+                    if seen != (ident.uid, ident.exe, ident.starttime):
+                        raise HelperError(f"process {int(d.name)} holding {target} does not match the identity "
+                                          "recorded in the GPU permit")
+                    break                      # a named, re-verified Strata process may hold the device
                 try:
                     comm = (d / "comm").read_text(errors="replace").strip()
                 except OSError:
@@ -311,32 +443,424 @@ def device_holders(devices, proc_root="/proc", *, exclude=()):
     return out
 
 
-def _check_gpu_window(platform, *, handoff_path=HANDOFF_PATH, hostname=None, now=None, proc_root="/proc",
-                      handoff_opener=os.open, handoff_fstat=os.fstat, kfd_node="/dev/kfd"):
+def _proc_identity_now(pid_dir):
+    """(uid, exe, starttime) of a live process, or None when it has exited meanwhile.  An
+    existing process whose identity files cannot be read makes the scan inconclusive: raise."""
+    try:
+        exe = os.readlink(pid_dir / "exe")
+        status = (pid_dir / "status").read_text(errors="replace")
+        stat = (pid_dir / "stat").read_text(errors="replace")
+    except FileNotFoundError:
+        if pid_dir.exists():
+            raise HelperError(f"cannot read {pid_dir} to verify an external GPU identity") from None
+        return None
+    except OSError as e:
+        raise HelperError(f"cannot read {pid_dir} to verify an external GPU identity: {e}") from None
+    uid = None
+    for line in status.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                uid = int(parts[1])
+            break
+    rp = stat.rfind(")")
+    fields = stat[rp + 2:].split() if rp >= 0 else []
+    if uid is None or len(fields) < 20 or not fields[19].isdigit():
+        raise HelperError(f"cannot read {pid_dir} to verify an external GPU identity")
+    return uid, exe, int(fields[19])
+
+
+def _check_profile(handoff, s):
+    """The instance must be the profile the permit names, or stricter: same image, same model
+    snapshot and file, the same argument names with values no greater than the permit's (a
+    numeric bound is an upper limit; flags and choices must be equal), no instance env, and a
+    memory cap no larger than the permit's (no cap is not stricter)."""
+    p = handoff.profile
+    if p.image != s.image:
+        raise HelperError(f"the GPU permit {handoff.profile_id} is for image {p.image}, not {s.image}")
+    if p.snapshot != s.model:
+        raise HelperError(f"the GPU permit {handoff.profile_id} is for snapshot {p.snapshot}, not {s.model}")
+    if s.args.get("model-file") != p.model_file:
+        raise HelperError(f"the GPU permit {handoff.profile_id} is for model file {p.model_file!r}, "
+                          f"not {s.args.get('model-file')!r}")
+    allowed = dict(p.args)
+    extra = sorted(set(s.args) - set(allowed) - {"model-file"})
+    if extra:
+        raise HelperError(f"args outside the GPU permit {handoff.profile_id}: {', '.join(extra)}")
+    missing = sorted(set(allowed) - set(s.args))
+    if missing:
+        raise HelperError(f"args the GPU permit {handoff.profile_id} requires are missing: {', '.join(missing)}")
+    for k, limit in allowed.items():
+        v = s.args.get(k)
+        if isinstance(limit, bool):
+            ok = v is limit
+        elif isinstance(limit, int):
+            ok = isinstance(v, int) and not isinstance(v, bool) and v <= limit
+        else:
+            ok = v == limit
+        if not ok:
+            raise HelperError(f"arg {k}={v!r} is outside the GPU permit {handoff.profile_id} (max {limit!r})")
+    if s.env:
+        raise HelperError(f"the GPU permit {handoff.profile_id} does not allow instance env: {', '.join(sorted(s.env))}")
+    if not (isinstance(s.memory_gib, int) and not isinstance(s.memory_gib, bool) and 0 < s.memory_gib <= p.memory_gib):
+        raise HelperError(f"memory_gib {s.memory_gib!r} is outside the GPU permit {handoff.profile_id} "
+                          f"(max {p.memory_gib})")
+
+
+def _check_gpu_permit(platform, spec, *, handoff_path=HANDOFF_PATH, hostname=None, now=None,
+                      handoff_opener=os.open, handoff_fstat=os.fstat):
+    """The static permit gate, checked before anything is stopped or started: a root-owned schema 2
+    permit for this host and PCI function, unexpired, whose profile admits this exact instance.
+    Returns the loaded permit."""
     handoff = load_handoff(handoff_path, opener=handoff_opener, fstat=handoff_fstat)
     host = socket.gethostname() if hostname is None else hostname
     now = time.time() if now is None else now
     if handoff is None:
-        raise HelperError(f"no valid GPU handoff record at {handoff_path} "
-                          "(root-owned JSON: host, pci_bdf, confirmed_by, expires, gw_drain, strata_stopped)")
+        raise HelperError(f"no valid GPU permit record at {handoff_path} (root-owned JSON, schema {HANDOFF_SCHEMA}: "
+                          "mode shared-probe|exclusive, host, pci_bdf, confirmed_by, decision_ref, expires, "
+                          "profile_id, profile{image, snapshot, model_file, args, memory_gib, max_tokens, "
+                          "gpu_budget_gib, gtt_free_floor_gib, mem_free_floor_gib, deadline_s}, "
+                          "external_identities)")
     if handoff.host != host:
-        raise HelperError(f"GPU handoff record is for {handoff.host}, not {host}")
+        raise HelperError(f"GPU permit record is for {handoff.host}, not {host}")
     if handoff.pci_bdf != platform.pci_bdf:
-        raise HelperError(f"GPU handoff record is for {handoff.pci_bdf}, not {platform.pci_bdf}")
+        raise HelperError(f"GPU permit record is for {handoff.pci_bdf}, not {platform.pci_bdf}")
     if handoff.expires <= now:
-        raise HelperError("the GPU handoff record has expired")
-    if not handoff.gw_drain:
-        raise HelperError("the GPU handoff record does not confirm the gpuworks agent was drained")
-    if not handoff.strata_stopped:
-        raise HelperError("the GPU handoff record does not confirm Strata was stopped")
-    users = external_gpu_users(proc_root)
-    if users:
-        raise HelperError("external GPU work is running: "
-                          + ", ".join(f"{u['kind']} pid {u['pid']}" for u in users))
-    holders = device_holders([kfd_node, platform.render_node], proc_root)
+        raise HelperError("the GPU permit record has expired")
+    _check_profile(handoff, spec)
+    return handoff
+
+
+def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd"):
+    """exclusive: nothing external on the GPU.  shared-probe: only the Strata processes the permit
+    names, each still with the recorded pid, start time, uid and executable, may run on the GPU;
+    the render node may only be held by a process the permit binds (Strata or desktop identity,
+    re-verified now) and the compute device /dev/kfd only by a bound Strata process; every other
+    external user or device holder is refused."""
+    shared = handoff.mode == "shared-probe"
+    strata = {i.pid: i for i in handoff.external_identities if i.kind == "strata"} if shared else {}
+    bound = {i.pid: i for i in handoff.external_identities} if shared else {}
+    for u in external_gpu_users(proc_root):
+        ident = strata.get(u["pid"]) if u["kind"] == "strata" else None
+        if ident is None:
+            raise HelperError(f"external GPU work is running: {u['kind']} pid {u['pid']}")
+        seen = _proc_identity_now(pathlib.Path(proc_root) / str(u["pid"]))
+        if seen is None:
+            continue                        # exited during the scan
+        if seen != (ident.uid, ident.exe, ident.starttime):
+            raise HelperError(f"external GPU work is running: strata pid {u['pid']} does not match the "
+                              "identity recorded in the GPU permit")
+    holders = (device_holders([kfd_node], proc_root, allowed=strata)
+               + device_holders([platform.render_node], proc_root, allowed=bound))
     if holders:
         raise HelperError("the GPU device is held by: "
                           + ", ".join(f"{h['comm'] or '?'} pid {h['pid']} ({h['device']})" for h in holders))
+
+
+def gpu_usage(platform, *, sys_root="/sys", meminfo="/proc/meminfo"):
+    """(gtt_total, gtt_used, mem_available) in bytes from the certified PCI device's sysfs files
+    and /proc/meminfo; None when any of them cannot be read or is inconsistent."""
+    pci = pathlib.Path(sys_root) / "bus" / "pci" / "devices" / (platform.pci_bdf or "")
+    try:
+        total = int((pci / "mem_info_gtt_total").read_text())
+        used = int((pci / "mem_info_gtt_used").read_text())
+        avail = None
+        for line in pathlib.Path(meminfo).read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        return None
+    if avail is None or total <= 0 or used < 0 or used > total:
+        return None
+    return total, used, avail
+
+
+GIB = 1 << 30
+HELPER_LAUNCHER = "/usr/lib/raytone-models/raytone-models-helper"
+TOKEN_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def _token_path(run_dir, instance_id):
+    return pathlib.Path(run_dir) / f"{instance_id}.watch-token"
+
+
+def _ready_path(run_dir, instance_id):
+    return pathlib.Path(run_dir) / f"{instance_id}.watch-ready"
+
+
+def _units_path(run_dir, instance_id):
+    return pathlib.Path(run_dir) / f"{instance_id}.watch-units"
+
+
+def _cap_path(run_dir, instance_id):
+    return pathlib.Path(run_dir) / f"{instance_id}.watch-cap"
+
+
+def _report_path(run_dir, instance_id, token):
+    return pathlib.Path(run_dir) / f"{instance_id}.{token[:8]}.watch.json"
+
+
+def _watch_unit(instance_id, token):
+    return f"raytone-watch-{instance_id}-{token[:8]}.service"
+
+
+def _read_text(path):
+    try:
+        return pathlib.Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def instance_gpu_usage(platform, *, proc_root="/proc", allowed=None):
+    """GPU memory (drm-total-gtt, bytes) held by DRM clients on the certified PCI function that
+    are not the Strata identities in `allowed` (the permit's kind "strata" entries).  Clients are
+    grouped by (drm-pdev, drm-client-id) before the allowed pids are excluded, so a client shared
+    between a Strata process and anything else is unattributable (None), as are a named pid whose
+    identity changed, an unreadable /proc entry or fdinfo, a DRM descriptor that cannot be placed
+    on a device, or a DRM fdinfo without drm-total-gtt.  None must never be read as zero."""
+    allowed = dict(allowed or {})
+    pci = platform.pci_bdf
+    proc_root = pathlib.Path(proc_root)
+    skip = {os.getpid()}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    clients = {}                       # (pdev, client_id) -> {"gtt": bytes, "pids": set()}
+    for d in entries:
+        if not d.name.isdigit() or int(d.name) in skip:
+            continue
+        fd_dir = d / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except FileNotFoundError:
+            if d.exists():
+                return None
+            continue
+        except OSError:
+            if d.exists():
+                return None
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except FileNotFoundError:
+                try:
+                    os.lstat(fd)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None
+                return None
+            except OSError:
+                if d.exists():
+                    return None
+                continue
+            if not target.startswith("/dev/dri/"):
+                continue
+            try:
+                text = (d / "fdinfo" / fd.name).read_text(errors="replace")
+            except FileNotFoundError:
+                if d.exists():
+                    return None            # a DRM descriptor of a live process without fdinfo
+                break
+            except OSError:
+                return None
+            kv = {}
+            for line in text.splitlines():
+                key, sep, value = line.partition(":")
+                if sep:
+                    kv[key.strip()] = value.strip()
+            if kv.get("drm-driver") is None or kv.get("drm-pdev") is None:
+                return None                # a DRM descriptor that cannot be placed on a device
+            if kv["drm-pdev"] != pci:
+                continue
+            cid, gtt_text = kv.get("drm-client-id"), kv.get("drm-total-gtt")
+            if not cid or not gtt_text:
+                return None
+            parts = gtt_text.split()
+            unit = parts[1] if len(parts) > 1 else "KiB"
+            try:
+                gtt = int(parts[0]) * {"KiB": 1024, "MiB": 1 << 20, "GiB": 1 << 30}[unit]
+            except (ValueError, IndexError, KeyError):
+                return None
+            c = clients.setdefault((kv["drm-pdev"], cid), {"gtt": gtt, "pids": set()})
+            c["gtt"] = max(c["gtt"], gtt)
+            c["pids"].add(int(d.name))
+    total = 0
+    for c in clients.values():
+        kinds = set()
+        for pid in c["pids"]:
+            ident = allowed.get(pid)
+            if ident is None:
+                kinds.add("other")
+                continue
+            seen = _proc_identity_now(proc_root / str(pid))
+            if seen is None:
+                kinds.add("gone")
+                continue
+            if seen != (ident.uid, ident.exe, ident.starttime):
+                return None                # a named Strata pid changed identity: not attributable
+            kinds.add("allowed")
+        if kinds <= {"allowed", "gone"}:
+            continue                       # only the permit's own Strata clients
+        if "allowed" in kinds:
+            return None                    # a client shared between Strata and another process
+        total += c["gtt"]                  # every non-allowed client on the device is ours
+    return total
+
+
+def _default_watcher_start(instance_id, token, *, run_dir=RUN_DIR, run=subprocess.run, ready_timeout=15.0,
+                           sleep=time.sleep, monotonic=time.monotonic, helper_launcher=HELPER_LAUNCHER):
+    """Start the root lifecycle supervisor of one GPU instance as a transient systemd unit and
+    wait until it reports ready for this generation token.  ExecStopPost binds the supervisor's
+    exit to the engine: if the supervisor ends while its token still owns the registration,
+    watch-ended stops the engine."""
+    unit = _watch_unit(instance_id, token)
+    r = run(["systemd-run", "--quiet", "--collect", f"--unit={unit}",
+             "--description=Raytone Models GPU permit supervisor",
+             "-p", f"ExecStopPost={helper_launcher} watch-ended {instance_id} {token}",
+             helper_launcher, "watch", instance_id, "--token", token],
+            capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise HelperError(f"systemd-run failed ({(r.stderr or '').strip()[-200:] or r.returncode})")
+    ready = _ready_path(run_dir, instance_id)
+    deadline = monotonic() + ready_timeout
+    while True:
+        if _read_text(ready) == token:
+            return
+        if monotonic() >= deadline:
+            raise HelperError(f"the GPU permit supervisor did not become ready within {ready_timeout:g}s")
+        sleep(0.2)
+
+
+def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hostname=None,
+          platform_probe=platform_mod.detect, systemctl=_systemctl, now=time.time, sleep=time.sleep, poll=1.0,
+          handoff_opener=os.open, handoff_fstat=os.fstat, usage=gpu_usage, instance_usage=instance_gpu_usage,
+          proc_root="/proc", lock_path=GPU_LOCK, max_ticks=None):
+    """Root lifecycle supervisor for one GPU instance (`raytone-models-helper watch ID --token T`),
+    a transient systemd unit whose ExecStopPost is `watch-ended`.
+
+    Until the instance is unregistered, or a newer generation's token replaces this one, it
+    re-reads the permit every `poll` seconds and stops the engine (two-phase `stop` under the GPU
+    gate; the engine unit has Restart=no, so it is not restarted) as soon as the permit is
+    removed, replaced or expired, no longer admits the registered instance, the deadline from
+    start has passed, the GPU telemetry cannot be read, the GTT free pool or host MemAvailable is
+    under its floors, or the instance's attributed GPU memory (DRM clients on the certified PCI
+    function other than the permit's own Strata identities) is over gpu_budget_gib or cannot be
+    attributed.  The ready marker ID.watch-ready (content: the token) is written after the first
+    tick that passes every check.  The stop reason goes to ID.<token8>.watch.json.  Returns the
+    stop reason, or None when the instance ended on its own or a newer generation took over."""
+    _check_id(instance_id)
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        raise HelperError("watch requires the 32-hex generation token of its registration")
+    entry = _registry(run_dir) / f"{instance_id}.json"
+    report = _report_path(run_dir, instance_id, token)
+    ready = _ready_path(run_dir, instance_id)
+    cap = _read_text(_cap_path(run_dir, instance_id))
+    started = now()
+    ticks = max_ticks
+    ready_written = False
+    while True:
+        if not entry.exists():
+            return None                    # the instance ended (normal exit)
+        if _read_text(_token_path(run_dir, instance_id)) != token:
+            return None                    # a newer generation owns the registration
+        t = now()
+        reason, handoff = None, None
+        try:
+            s = spec_mod.load(json.loads(entry.read_text()))
+        except (OSError, ValueError, spec_mod.SpecError):
+            s, reason = None, "the registration is unreadable"
+        if reason is None:
+            try:
+                plat = platform_probe()
+            except Exception as e:       # fail closed: a supervisor that cannot probe stops the engine
+                plat, reason = None, f"the platform cannot be probed: {e}"
+        if reason is None:
+            try:
+                handoff = load_handoff(handoff_path, opener=handoff_opener, fstat=handoff_fstat)
+            except Exception:
+                handoff = None
+            host = socket.gethostname() if hostname is None else hostname
+            if handoff is None:
+                reason = "the GPU permit is removed or invalid"
+            elif handoff.host != host or handoff.pci_bdf != plat.pci_bdf:
+                reason = "the GPU permit is for another host or device"
+            elif handoff.expires <= t:
+                reason = "the GPU permit expired"
+            else:
+                try:
+                    _check_profile(handoff, s)
+                except HelperError as e:
+                    reason = str(e)
+                else:
+                    if cap is None or str(handoff.profile.max_tokens) != cap:
+                        # the guard in the running engine enforces the cap it was started with
+                        reason = ("the GPU permit changed the generation cap; the running engine enforces "
+                                  f"the cap it was started with ({cap})")
+        if reason is None:
+            p = handoff.profile
+            if t - started > p.deadline_s:
+                reason = f"the permit deadline of {p.deadline_s} s has passed"
+            else:
+                try:
+                    u = usage(plat)
+                except Exception:
+                    u = None
+                if u is None:
+                    reason = "the GPU telemetry cannot be read"
+                else:
+                    total, used, avail = u
+                    if total - used < p.gtt_free_floor_gib * GIB:
+                        reason = f"GTT free {total - used} B is under the {p.gtt_free_floor_gib} GiB floor"
+                    elif avail < p.mem_free_floor_gib * GIB:
+                        reason = f"host MemAvailable {avail} B is under the {p.mem_free_floor_gib} GiB floor"
+                    else:
+                        # only the permit's Strata processes are excluded from the attribution;
+                        # permit-bound desktop clients stay counted (conservative upper bound)
+                        allowed = ({i.pid: i for i in handoff.external_identities if i.kind == "strata"}
+                                   if handoff.mode == "shared-probe" else {})
+                        try:
+                            inst = instance_usage(plat, proc_root=proc_root, allowed=allowed)
+                        except Exception:
+                            inst = None
+                        if inst is None:
+                            reason = "the GPU usage of this instance cannot be attributed"
+                        elif inst > p.gpu_budget_gib * GIB:
+                            reason = (f"the instance's attributed GPU usage {inst} B is over the "
+                                      f"{p.gpu_budget_gib} GiB budget")
+        if reason is not None:
+            stopped = None
+            try:
+                stopped = stop(instance_id, run_dir=run_dir, systemctl=systemctl, expected_token=token,
+                               lock_path=lock_path)
+            except HelperError as e:
+                if "GPU gate" not in str(e):
+                    raise
+                # a start holds the gate: re-evaluate on a later tick (the token may have changed)
+            except Exception as e:
+                print(f"watch: stopping {instance_id} failed: {e}", file=sys.stderr, flush=True)
+            if stopped is None:
+                if ticks is not None:
+                    ticks -= 1
+                    if ticks <= 0:
+                        return None
+                sleep(poll)
+                continue
+            if not stopped:
+                return None               # superseded between the check and the stop
+            report.write_text(json.dumps({"id": instance_id, "token": token, "stopped_reason": reason, "time": t}))
+            return reason
+        if not ready_written:
+            ready.write_text(token)
+            ready_written = True
+        if ticks is not None:
+            ticks -= 1
+            if ticks <= 0:
+                return None
+        sleep(poll)
 
 
 @contextlib.contextmanager
@@ -463,21 +987,129 @@ def _amd_gpu_engine(s, plat):
     return plat is not None and plat.is_amd and s.engine not in spec_mod.SCENE_CPU
 
 
+def _default_stop_retry(instance_id, token, *, popen=subprocess.Popen, launcher=HELPER_LAUNCHER):
+    """Detached fallback when neither stopping the engine nor restarting its supervisor worked:
+    run the persistent stop-retry loop in its own session; it keeps retrying the generation-
+    checked stop until systemctl confirms it, the registration is gone or the generation was
+    superseded, without needing systemd-run."""
+    popen([launcher, "stop-retry", instance_id, token], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+def stop_retry_loop(instance_id, token, *, run_dir=RUN_DIR, systemctl=_systemctl, lock_path=GPU_LOCK, sleep=time.sleep,
+                    poll=1.0, max_cycles=None, **_):
+    """Persistent stop fallback (`raytone-models-helper stop-retry ID TOKEN`): until the engine is
+    confirmed stopped by a generation-checked stop, the registration is gone, or a newer token
+    superseded this generation, retry on every poll.  Gate contention and failing systemctl stops
+    are retried forever (never a silent timeout); only a registration whose own token vanished is
+    left alone, because stopping it could not be proven to be this generation's engine."""
+    _check_id(instance_id)
+    if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        raise HelperError("stop-retry requires the 32-hex generation token of its registration")
+    entry = _registry(run_dir) / f"{instance_id}.json"
+    cycles = 0
+    while True:
+        tok = _read_text(_token_path(run_dir, instance_id))
+        if not entry.exists():
+            return "gone"
+        if tok is not None and tok != token:
+            return "superseded"
+        cycles += 1
+        try:
+            if stop(instance_id, run_dir=run_dir, systemctl=systemctl, expected_token=token, lock_path=lock_path):
+                return "stopped"
+            cur = _read_text(_token_path(run_dir, instance_id))
+            if cur is not None and cur != token:
+                return "superseded"       # another generation was confirmed
+            if cur is None and entry.exists():
+                print(f"stop-retry: {instance_id} is registered without its generation token; refusing an "
+                      "unverified stop, waiting", file=sys.stderr, flush=True)
+            # cur == token: the token was only transiently unreadable inside stop(); retry
+        except HelperError as e:
+            if "GPU gate" not in str(e):
+                raise
+        except Exception as e:
+            print(f"stop-retry: stopping {instance_id} failed: {e}", file=sys.stderr, flush=True)
+        if max_cycles is not None and cycles >= max_cycles:
+            return None
+        sleep(poll)
+
+
+def _rollback_start(systemctl, unit, files, *, watcher_start=None, watch_args=None, stop_retry=None, retry_args=None,
+                    attempts=3, sleep=time.sleep):
+    """Stop the engine unit and confirm it stopped before the registration files are removed.
+
+    Returns ("stopped", None) when the unit is confirmed stopped and the files are gone.  When
+    the stop keeps failing the files are kept and closure is attempted in order: restart the
+    supervisor (watcher_start) so it keeps enforcing the permit and retrying the stop
+    ("supervised"), then a detached stop-retry callback ("retrying").  If neither can be
+    started the result is ("unresolved", detail) - the failure is never swallowed."""
+    errors = []
+    for attempt in range(max(1, attempts)):
+        try:
+            systemctl(["stop", unit])
+        except Exception as e:
+            errors.append(f"stop attempt {attempt + 1}: {e}")
+            if attempt + 1 < attempts:
+                sleep(0.2)
+            continue
+        for p in files:
+            p.unlink(missing_ok=True)
+        return "stopped", None
+    if watcher_start is not None and watch_args is not None:
+        try:
+            watcher_start(*watch_args)
+            return "supervised", "; ".join(errors)
+        except Exception as e:
+            errors.append(f"supervisor restart: {e}")
+    if stop_retry is not None and retry_args is not None:
+        try:
+            stop_retry(*retry_args)
+            return "retrying", "; ".join(errors)
+        except Exception as e:
+            errors.append(f"stop-retry callback: {e}")
+    return "unresolved", "; ".join(errors)
+
+
+def _rollback_reason(systemctl, unit, files, why, *, watcher_start=None, watch_args=None, stop_retry=None,
+                     retry_args=None):
+    """Run the rollback of a failed start and return the HelperError to raise: the original
+    failure when the engine is confirmed stopped and the files are gone, or a message naming
+    what still runs and what keeps watching it (supervisor restarted / stop-retry callback) or
+    that neither could be started (never silent)."""
+    status, detail = _rollback_start(systemctl, unit, files, watcher_start=watcher_start, watch_args=watch_args,
+                                     stop_retry=stop_retry, retry_args=retry_args)
+    if status == "stopped":
+        return HelperError(why)
+    if status == "supervised":
+        return HelperError(f"{why}; {unit} did not stop and a supervisor was restarted to keep enforcing the stop "
+                           f"({detail})")
+    if status == "retrying":
+        return HelperError(f"{why}; {unit} did not stop and a stop-retry callback is running ({detail})")
+    return HelperError(f"{why}; {unit} did not stop and neither a supervisor nor a stop-retry callback could be "
+                       f"started: {detail}")
+
+
 def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, engine_user=_engine_user, chown=os.chown,
           local_images=local_images, local_entries=local_engines, platform_probe=platform_mod.detect,
           policy_loader=platform_mod.load_policy, inspect=None, handoff_path=HANDOFF_PATH, lock_path=GPU_LOCK,
           run_lock_path=GPU_RUN_LOCK, handoff_opener=os.open, handoff_fstat=os.fstat,
-          hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd", run_wait=20.0, sleep=time.sleep):
+          hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd", run_wait=20.0, sleep=time.sleep,
+          usage=gpu_usage, watcher_start=_default_watcher_start, stop_retry=_default_stop_retry):
     s = _load(text)
     plat = platform_probe()
     policy = policy_loader()
     _check_model(s, store)
     info = _check_image(s, local_images, platform=plat, inspect=inspect, entries=local_entries)
     amd_gpu = _amd_gpu_engine(s, plat)
+    # On an AMD host every start takes the GPU gate: a CPU start that replaces a GPU instance of
+    # the same id must rotate the generation, not race the old supervisor outside the lock.
+    gated = plat is not None and plat.is_amd
     replacing = None
-    with contextlib.ExitStack() as stack:
-        if amd_gpu:
-            stack.enter_context(gpu_lock(lock_path))
+    old_units = []
+    token = token_path = ready_path = cap_path = None
+    with (gpu_lock(lock_path) if gated else contextlib.nullcontext()):
+        if gated:
             holder = _run_lock_info(run_lock_path)
             if holder is not None:
                 if holder != s.id:
@@ -499,8 +1131,24 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             if other.served_name == s.served_name:
                 raise HelperError(f"{other.served_name} is already served by {other_id}")
         unit = f"raytone-engine@{s.id}.service"
+        handoff = None
+        if amd_gpu:
+            # the permit, its expiry and the profile binding are checked BEFORE anything is
+            # stopped: a same-id start with arguments the permit does not admit must leave a
+            # running instance alone
+            handoff = _check_gpu_permit(plat, s, handoff_path=handoff_path, hostname=hostname, now=now,
+                                        handoff_opener=handoff_opener, handoff_fstat=handoff_fstat)
+        if amd_gpu or (gated and _token_path(run_dir, s.id).exists()):
+            # a new generation: a GPU start always, and any start (even a CPU engine) that
+            # replaces a registration with a generation token (the old supervisor yields on it)
+            token = uuid.uuid4().hex
+            token_path = _token_path(run_dir, s.id)
+            ready_path = _ready_path(run_dir, s.id)
+            cap_path = _cap_path(run_dir, s.id)
+            old_units = [u for u in (_read_text(_units_path(run_dir, s.id)) or "").splitlines()
+                         if u and u != _watch_unit(s.id, token)]
         stopped_old = False
-        if amd_gpu and replacing is not None:
+        if replacing is not None:
             # the running same-id engine's container holds /dev/kfd and the render node until it
             # has exited: stop it and wait for its ExecStart to release the run lock before the
             # device-holder check below
@@ -513,9 +1161,9 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
                         raise HelperError(f"the previous {s.id} did not release the GPU within {run_wait:g}s")
                     sleep(0.05)
         if amd_gpu:
-            _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
-                              proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
-                              kfd_node=kfd_node)
+            _check_external(handoff, plat, proc_root=proc_root, kfd_node=kfd_node)
+            if usage(plat) is None:
+                raise HelperError("cannot read the certified GPU usage for the permit budget")
         (uid, gid), _ = user, groups
         pathlib.Path(cache).mkdir(parents=True, exist_ok=True, mode=0o711)
         mine = pathlib.Path(cache) / s.id
@@ -530,13 +1178,31 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
         if s.id in registered and not stopped_old:
             # `systemctl start` leaves a running unit as it is: stop the old instance first
             systemctl(["stop", unit])
+        if token is not None:
+            # the new generation owns the registration from here on: its token is written before
+            # the entry so an older supervisor yields instead of acting on the new registration;
+            # the cap the running guard enforces is recorded so a permit tightening it later is
+            # seen by the supervisor (a CPU generation has no guard and no cap)
+            _write(token_path, token)
+            if amd_gpu:
+                _write(cap_path, str(handoff.profile.max_tokens))
+            else:
+                cap_path.unlink(missing_ok=True)
+                _units_path(run_dir, s.id).unlink(missing_ok=True)
+            ready_path.unlink(missing_ok=True)
         entry = _registry(run_dir) / f"{s.id}.json"
         _write(entry, s.to_json())
         try:
             systemctl(["start", unit])
-        except subprocess.CalledProcessError as e:
+        except Exception as e:
             entry.unlink(missing_ok=True)
-            raise HelperError(f"{unit} did not start ({e.returncode})") from None
+            if token is not None:
+                token_path.unlink(missing_ok=True)
+                ready_path.unlink(missing_ok=True)
+                cap_path.unlink(missing_ok=True)
+            if isinstance(e, subprocess.CalledProcessError):
+                raise HelperError(f"{unit} did not start ({e.returncode})") from None
+            raise
         if amd_gpu and run_wait > 0:
             # The unit is Type=simple: systemctl returns before the gate in ExecStart has run.
             # Keep gpu.lock until THIS instance's ExecStart holds gpu-run.lock (the id written in
@@ -545,12 +1211,29 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             deadline = time.monotonic() + run_wait
             while _run_lock_info(run_lock_path) != s.id:
                 if time.monotonic() >= deadline:
-                    entry.unlink(missing_ok=True)
-                    with contextlib.suppress(OSError, subprocess.CalledProcessError):
-                        systemctl(["stop", unit])
-                    raise HelperError(f"{unit} did not reach its ExecStart within {run_wait:g}s")
+                    raise _rollback_reason(systemctl, unit, [entry, token_path, ready_path, cap_path],
+                                           f"{unit} did not reach its ExecStart within {run_wait:g}s",
+                                           watcher_start=watcher_start, watch_args=(s.id, token),
+                                           stop_retry=stop_retry, retry_args=(s.id, token))
                 sleep(0.05)
-        return s
+        if amd_gpu:
+            # the root lifecycle supervisor enforces the permit's expiry/revocation and budgets;
+            # without it the engine must not keep running
+            try:
+                watcher_start(s.id, token)
+            except Exception as e:
+                raise _rollback_reason(systemctl, unit, [entry, token_path, ready_path, cap_path],
+                                       f"could not start the GPU permit supervisor: {e}",
+                                       watcher_start=watcher_start, watch_args=(s.id, token),
+                                       stop_retry=stop_retry, retry_args=(s.id, token)) from e
+            with open(_units_path(run_dir, s.id), "a") as f:
+                f.write(_watch_unit(s.id, token) + "\n")
+    # the gate is released: older supervisors of this instance are reaped best effort (they also
+    # yield on their own when they see the new token)
+    for old in old_units:
+        with contextlib.suppress(Exception):
+            systemctl(["stop", old])
+    return s
 
 
 def _check_id(instance_id):
@@ -558,16 +1241,89 @@ def _check_id(instance_id):
         raise HelperError("bad instance id")
 
 
-def stop(instance_id, *, store=None, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, **_):
+def stop(instance_id, *, store=None, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, expected_token=None,
+         lock_path=GPU_LOCK, **_):
+    """Two-phase stop under the GPU gate: when expected_token is given it must still be the
+    registered generation (else nothing is touched and False is returned); the engine unit is
+    stopped first and only after systemctl confirms the stop are the registration, generation
+    token, ready marker and watch-unit list removed.  A failing stop raises and keeps the state."""
     _check_id(instance_id)
-    systemctl(["stop", f"raytone-engine@{instance_id}.service"])
-    (_registry(run_dir) / f"{instance_id}.json").unlink(missing_ok=True)
+    with gpu_lock(lock_path):
+        if expected_token is not None and _read_text(_token_path(run_dir, instance_id)) != expected_token:
+            return False
+        systemctl(["stop", f"raytone-engine@{instance_id}.service"])
+        for p in (_registry(run_dir) / f"{instance_id}.json", _token_path(run_dir, instance_id),
+                  _ready_path(run_dir, instance_id), _cap_path(run_dir, instance_id),
+                  _units_path(run_dir, instance_id)):
+            p.unlink(missing_ok=True)
+        return True
 
 
 def unregister(instance_id, *, run_dir=RUN_DIR, **_):
     """The unit's ExecStopPost: an engine that ended, however, leaves the registry."""
     _check_id(instance_id)
     (_registry(run_dir) / f"{instance_id}.json").unlink(missing_ok=True)
+
+
+def watch_ended(instance_id, token, *, run_dir=RUN_DIR, systemctl=_systemctl, lock_path=GPU_LOCK, wait_s=60.0,
+                sleep=time.sleep, monotonic=time.monotonic, **_):
+    """The supervisor unit's ExecStopPost: when the supervisor ends for any reason while its
+    token still owns a registered instance, stop the engine under the GPU gate with the
+    generation check (only the callback's own token can stop it) and remove the state only after
+    systemctl confirmed the stop.  When the instance already ended (the normal exit) this
+    generation's ready, token and cap markers are removed under the gate after re-checking that
+    no newer registration took over.  A token that is no longer the registered one is left
+    alone.  Gate contention and failing stops are retried for up to wait_s; failure is raised."""
+    _check_id(instance_id)
+    entry = _registry(run_dir) / f"{instance_id}.json"
+    deadline = monotonic() + wait_s
+    while True:
+        tok = _read_text(_token_path(run_dir, instance_id))
+        if tok is not None and tok != token:
+            return "superseded"
+        if not entry.exists():
+            try:
+                with gpu_lock(lock_path):
+                    if _read_text(_token_path(run_dir, instance_id)) != token or entry.exists():
+                        return "superseded"      # a newer generation or registration appeared meanwhile
+                    for p in (_ready_path(run_dir, instance_id), _token_path(run_dir, instance_id),
+                              _cap_path(run_dir, instance_id)):
+                        p.unlink(missing_ok=True)
+                return "clean"
+            except HelperError as e:
+                if "GPU gate" not in str(e) or monotonic() >= deadline:
+                    raise
+            except Exception as e:
+                print(f"watch-ended: cleaning {instance_id} failed: {e}", file=sys.stderr, flush=True)
+                if monotonic() >= deadline:
+                    raise
+            sleep(0.5)
+            continue
+        try:
+            ok = stop(instance_id, run_dir=run_dir, systemctl=systemctl, expected_token=token, lock_path=lock_path)
+        except HelperError as e:
+            if "GPU gate" not in str(e) or monotonic() >= deadline:
+                raise
+            sleep(0.5)
+            continue
+        except Exception as e:
+            print(f"watch-ended: stopping {instance_id} failed: {e}", file=sys.stderr, flush=True)
+            if monotonic() >= deadline:
+                raise
+            sleep(0.5)
+            continue
+        if ok:
+            return "stopped"
+        cur = _read_text(_token_path(run_dir, instance_id))
+        if cur is None and entry.exists():
+            raise HelperError("the registration has no generation token; refusing an unverified stop")
+        if cur == token:
+            # the token was only transiently unreadable inside stop(): confirm again while in time
+            if monotonic() >= deadline:
+                raise HelperError(f"could not confirm the generation of {instance_id} for a stop within {wait_s:g}s")
+            sleep(0.5)
+            continue
+        return "superseded"
 
 
 _RUN_LOCK_FDS = []          # keeps the ExecStart run lock open until os.execvp (inheritable)
@@ -587,7 +1343,7 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
     if s.id != instance_id:
         raise HelperError("registry entry does not match its name")
     # The ExecStart re-checks everything start() did: a unit restart or a stale registration
-    # cannot bypass the opt-in, the image identity, the platform or the handoff window.
+    # cannot bypass the opt-in, the image identity, the platform or the GPU permit.
     plat = platform_probe()
     policy = policy_loader()
     _check_model(s, store)
@@ -599,15 +1355,21 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
     except platform_mod.PlatformError as e:
         raise HelperError(str(e)) from None
     amd_gpu = _amd_gpu_engine(s, plat)
+    handoff = None
     if amd_gpu:
-        _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
-                          proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
-                          kfd_node=kfd_node)
+        handoff = _check_gpu_permit(plat, s, handoff_path=handoff_path, hostname=hostname, now=now,
+                                    handoff_opener=handoff_opener, handoff_fstat=handoff_fstat)
+        _check_external(handoff, plat, proc_root=proc_root, kfd_node=kfd_node)
         # Held until docker run exits (inherited across execvp) and tagged with this instance id;
         # a second GPU engine or a restart while it runs is refused by the same lock.
         _RUN_LOCK_FDS.append(_acquire_run_lock(run_lock_path, s.id))
-    return engines.docker_argv(s, store=str(store), cache=str(pathlib.Path(cache) / s.id), user=user,
+    argv = engines.docker_argv(s, store=str(store), cache=str(pathlib.Path(cache) / s.id), user=user,
                                groups=groups, platform=plat)
+    if amd_gpu and s.engine == "llamacpp":
+        # the guard in the AMD image enforces this cap on every generation request; llama-server
+        # itself treats --n-predict only as its default
+        argv += ["--n-predict", str(handoff.profile.max_tokens)]
+    return argv
 
 
 # On RaytoneOS K3s uses KillMode=process. Its container scopes survive a service stop,
@@ -740,6 +1502,15 @@ def parse_args(argv):
     sub.add_parser("stop-workspace").add_argument("--confirm", action="store_true", required=True)
     for name in ("stop", "run", "unregister"):
         sub.add_parser(name).add_argument("id")
+    w = sub.add_parser("watch")
+    w.add_argument("id")
+    w.add_argument("--token", required=True)
+    e = sub.add_parser("watch-ended")
+    e.add_argument("id")
+    e.add_argument("token")
+    r = sub.add_parser("stop-retry")
+    r.add_argument("id")
+    r.add_argument("token")
     return p.parse_args(argv)
 
 
@@ -778,6 +1549,15 @@ def main(argv=None):
     try:
         if a.command in ("start-workspace", "stop-workspace", "start-console", "stop-console"):
             _manage_workspace(a.command)
+            return 0
+        if a.command == "watch":
+            print(json.dumps({"watched": a.id, "stopped_reason": watch(a.id, token=a.token)}))
+            return 0
+        if a.command == "watch-ended":
+            print(json.dumps({"watch_ended": a.id, "result": watch_ended(a.id, a.token)}))
+            return 0
+        if a.command == "stop-retry":
+            print(json.dumps({"stop_retry": a.id, "result": stop_retry_loop(a.id, a.token)}))
             return 0
         store = _store_from_config()
         if a.command == "start":

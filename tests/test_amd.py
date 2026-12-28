@@ -31,7 +31,9 @@ def amd_platform(render_node="/dev/dri/renderD128", **over):
 
 
 def amd_gpu_spec(**over):
-    return llamacpp(image=AMD_IMG, **over)
+    d = {"image": AMD_IMG, "memory_gib": 64}
+    d.update(over)
+    return llamacpp(**d)
 
 
 def amd_cpu_spec(**over):
@@ -69,7 +71,7 @@ AMD_LLAMA_ARGV = [
     '--env=USER=raytone-engine', '--env=LOGNAME=raytone-engine', '--env=XDG_CACHE_HOME=/cache',
     '--env=VLLM_CACHE_ROOT=/cache/vllm', '--env=TRITON_CACHE_DIR=/cache/triton',
     '--env=TORCHINDUCTOR_CACHE_DIR=/cache/inductor', '--label=org.raytone.models.id=qwen38-27b',
-    DIGEST, 'llama-server', '-m', '/hf/hub/' + GGUF + '/Qwen3-0.6B-Q4_K_M.gguf', '--alias', 'qwen3-0.6b',
+    DIGEST, 'llama-server-guard', '-m', '/hf/hub/' + GGUF + '/Qwen3-0.6B-Q4_K_M.gguf', '--alias', 'qwen3-0.6b',
     '--host', '0.0.0.0', '--port', '8000', '--metrics', '--ctx-size', '32768', '--flash-attn', 'on', '--jinja',
     '--n-gpu-layers', '999']
 
@@ -193,6 +195,12 @@ class AmdHelperTests(unittest.TestCase):
         self.calls = []
         self.chowned = []
         self.user_platforms = []
+        self.watchers = []
+        self.retries = []
+        self.instance_used = 0
+        self.gtt_total = 125 * (1 << 30)
+        self.gtt_used = 36 * (1 << 30)
+        self.mem_avail = 80 * (1 << 30)
         self.handoff = t / "gpu-handoff.json"
         self.proc = t / "proc"; self.proc.mkdir()
         self.lock = t / "gpu.lock"
@@ -221,7 +229,10 @@ class AmdHelperTests(unittest.TestCase):
                           inspect=self.inspect, handoff_path=self.handoff, lock_path=self.lock,
                           run_lock_path=self.run_lock, handoff_fstat=root_fstat(),
                           hostname="raytone-gmktec-evox3", now=1000,
-                          proc_root=self.proc, kfd_node=self.kfd, run_wait=0)
+                          proc_root=self.proc, kfd_node=self.kfd, run_wait=0,
+                          usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                          watcher_start=lambda iid, token: self.watchers.append((iid, token)),
+                          stop_retry=lambda iid, token: self.retries.append((iid, token)))
 
     def tearDown(self):
         while helper._RUN_LOCK_FDS:
@@ -241,19 +252,47 @@ class AmdHelperTests(unittest.TestCase):
             raise self.inspect_result
         return self.inspect_result
 
-    def write_handoff(self, **over):
-        data = {"host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0", "confirmed_by": "levin",
-                "expires": 2000, "gw_drain": True, "strata_stopped": True}
-        data.update(over)
-        self.handoff.write_text(json.dumps(data))
+    # the arguments of amd_gpu_spec() without model-file, as bounds a permit may name
+    PERMIT_ARGS = {"ctx-size": 32768, "n-gpu-layers": 999, "flash-attn": "on", "jinja": True}
+    # the S1 probe budgets of decision 3 (the fixture sizes above are not these)
+    BUDGET = {"gpu_budget_gib": 2, "gtt_free_floor_gib": 32, "mem_free_floor_gib": 32, "deadline_s": 300}
 
-    def fake_proc(self, pid, comm, argv, fds=()):
+    def write_handoff(self, **over):
+        permit = {"schema": 2, "mode": "exclusive",
+                  "host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0", "confirmed_by": "levin",
+                  "decision_ref": "C:/TEMP/reviews/rm_amd_decision3.txt", "expires": 2000,
+                  "profile_id": "qwen3-probe",
+                  "profile": {"image": AMD_IMG, "snapshot": GGUF, "model_file": "Qwen3-0.6B-Q4_K_M.gguf",
+                              "args": dict(self.PERMIT_ARGS), "memory_gib": 64, "max_tokens": 64,
+                              **self.BUDGET},
+                  "external_identities": []}
+        for k, v in over.items():
+            if k == "profile":
+                permit["profile"] = {**permit["profile"], **v}
+            else:
+                permit[k] = v
+        self.handoff.write_text(json.dumps(permit))
+
+    def shared_permit(self, identities):
+        """identities: [(pid, exe)] of fake Strata processes created with uid=1000, starttime=1234."""
+        self.write_handoff(mode="shared-probe", external_identities=[
+            {"kind": "strata", "pid": pid, "starttime": 1234, "uid": 1000, "exe": exe} for pid, exe in identities])
+
+    def fake_proc(self, pid, comm, argv, fds=(), uid=0, starttime=1234, exe=None, fdinfo=None):
         d = self.proc / str(pid)
+        shutil.rmtree(d, ignore_errors=True)
         (d / "fd").mkdir(parents=True, exist_ok=True)
         (d / "comm").write_text(comm + "\n")
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        (d / "status").write_text(f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        # /proc/<pid>/stat: fields after the comm; starttime is field 22 (index 19 after ")")
+        (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(["S"] + ["0"] * 18 + [str(starttime)]) + "\n")
+        (d / "exe").symlink_to(exe if exe is not None else argv[0])
         for i, target in enumerate(fds):
             (d / "fd" / str(3 + i)).symlink_to(target)
+        for name, text in (fdinfo or {}).items():
+            (d / "fdinfo").mkdir(exist_ok=True)
+            (d / "fdinfo" / name).write_text(text)
 
     def start(self, data, **over):
         return helper.start(json.dumps(data), **{**self.paths, **over})
@@ -307,8 +346,8 @@ class AmdHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(helper.HelperError, "forbidden environment"):
             helper.run_argv("kokoro-82m", **self.paths)
 
-    def test_gpu_start_requires_a_valid_handoff_window(self):
-        with self.assertRaisesRegex(helper.HelperError, "handoff"):
+    def test_gpu_start_requires_a_valid_permit(self):
+        with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
             self.start(amd_gpu_spec())
         self.write_handoff(expires=999)
         with self.assertRaisesRegex(helper.HelperError, "expired"):
@@ -319,17 +358,98 @@ class AmdHelperTests(unittest.TestCase):
         self.write_handoff(pci_bdf="0000:67:00.0")
         with self.assertRaisesRegex(helper.HelperError, "0000:67:00.0"):
             self.start(amd_gpu_spec())
-        # the record must name the GW drain and the Strata stop window
-        self.write_handoff(gw_drain=False)
-        with self.assertRaisesRegex(helper.HelperError, "gpuworks agent was drained"):
+        # the old GW-style record (gw_drain / strata_stopped booleans) is not a permit
+        self.handoff.write_text(json.dumps({"host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0",
+                                            "confirmed_by": "levin", "expires": 2000, "gw_drain": True,
+                                            "strata_stopped": True}))
+        with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
             self.start(amd_gpu_spec())
-        self.write_handoff(gw_drain=True, strata_stopped=False)
-        with self.assertRaisesRegex(helper.HelperError, "Strata was stopped"):
-            self.start(amd_gpu_spec())
+        # unknown mode, missing decision reference, shared-probe without identities, exclusive with
+        # identities, malformed identity, schema 3: none of them is a permit
+        for bad in (dict(mode="open"), dict(decision_ref=" "), dict(schema=3), dict(schema=True),
+                    dict(mode="shared-probe", external_identities=[]),
+                    dict(mode="exclusive", external_identities=[{"kind": "strata", "pid": 5, "starttime": 7,
+                                                                 "uid": 1000, "exe": "/x/strata"}]),
+                    dict(mode="shared-probe", external_identities=[{"kind": "gpuworks-agent", "pid": 5,
+                                                                    "starttime": 7, "uid": 1000, "exe": "/x/a"}]),
+                    dict(mode="shared-probe", external_identities=[{"kind": "strata", "pid": 5, "starttime": 7,
+                                                                    "uid": 1000, "exe": "relative"}]),
+                    dict(mode="shared-probe", external_identities=[{"kind": "strata", "pid": 0, "starttime": 7,
+                                                                    "uid": 1000, "exe": "/x/strata"}]),
+                    dict(mode="shared-probe", external_identities=[{"kind": "strata", "pid": 5, "starttime": 7,
+                                                                    "uid": 1000, "exe": "/x/s"}] * 2),
+                    dict(profile={"memory_gib": 0}), dict(profile={"max_tokens": True}),
+                    dict(profile={"gpu_budget_gib": 0}), dict(profile={"deadline_s": 0}),
+                    dict(profile={"gtt_free_floor_gib": -1}), dict(profile={"mem_free_floor_gib": True}),
+                    dict(profile={"gpu_budget_gib": None}), dict(profile={"deadline_s": "300"}),
+                    dict(profile={"model_file": "a/b.gguf"}),
+                    dict(profile={"args": {"ctx-size": 1.5}}),
+                    dict(profile={"image": ""})):
+            with self.subTest(bad):
+                self.write_handoff(**bad)
+                with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
+                    self.start(amd_gpu_spec())
         self.assertEqual(self.calls, [])
 
-    def test_external_gpu_work_refuses_even_with_a_valid_handoff(self):
-        self.write_handoff()
+    def test_the_permit_binds_image_snapshot_args_and_memory(self):
+        self.write_handoff(profile={"args": {"ctx-size": 4096, "n-gpu-layers": 99, "flash-attn": "off",
+                                             "jinja": True}})
+        exact = {"model-file": "Qwen3-0.6B-Q4_K_M.gguf", "ctx-size": 4096, "n-gpu-layers": 99,
+                 "flash-attn": "off", "jinja": True}
+        self.start(amd_gpu_spec(args=exact))               # equal to the permit: admitted
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
+        self.calls.clear()
+        # numeric bounds may be tightened (smaller context, fewer GPU layers, smaller memory cap)
+        self.start(amd_gpu_spec(args={**exact, "ctx-size": 512, "n-gpu-layers": 40}, memory_gib=8))
+        self.calls.clear()
+        alt = "models--other--repo/snapshots/" + "1" * 40
+        (self.store / "hub" / alt).mkdir(parents=True)
+        cases = [
+            ("snapshot", dict(model=alt), "for snapshot"),
+            ("model file", dict(args={**exact, "model-file": "other.gguf"}), "model file"),
+            ("looser ctx", dict(args={**exact, "ctx-size": 8192}), r"ctx-size=8192"),
+            ("looser layers", dict(args={**exact, "n-gpu-layers": 100}), r"n-gpu-layers=100"),
+            ("other choice", dict(args={**exact, "flash-attn": "on"}), "flash-attn"),
+            ("flag removed", dict(args={k: v for k, v in exact.items() if k != "jinja"}), "missing: jinja"),
+            ("arg added", dict(args={**exact, "parallel": 1}), "outside the GPU permit"),
+            ("bigger memory", dict(memory_gib=65), "memory_gib 65"),
+            ("no memory cap", dict(memory_gib=None), "memory_gib None"),
+        ]
+        for name, over, regex in cases:
+            with self.subTest(name):
+                d = amd_gpu_spec(args=dict(exact), memory_gib=64)
+                d.update(over)
+                with self.assertRaisesRegex(helper.HelperError, regex):
+                    self.start(d)
+        self.assertEqual(self.calls, [])
+        # another recorded, inspected image passes the image gate but not the permit's binding
+        # (instance env needs no case here: the llamacpp spec refuses every env name already)
+        alt_id = "sha256:" + "b" * 64
+        alt_img = f"raytone/llamacpp-amd-gfx1151@{alt_id}"
+        self.images["raytone/llamacpp-amd-gfx1151"] = alt_img
+        self.entries["raytone/llamacpp-amd-gfx1151"]["image"] = alt_img
+        self.inspect_result = platform_mod.ImageInfo(alt_id, "linux", "amd64")
+        try:
+            with self.assertRaisesRegex(helper.HelperError, "for image"):
+                self.start(amd_gpu_spec(args=exact, image=alt_img))
+        finally:
+            self.images["raytone/llamacpp-amd-gfx1151"] = AMD_IMG
+            self.entries["raytone/llamacpp-amd-gfx1151"]["image"] = AMD_IMG
+            self.inspect_result = platform_mod.ImageInfo(DIGEST, "linux", "amd64")
+        self.assertEqual(self.calls, [])
+        # the ExecStart gate applies the same binding: the admitted exact spec passes, a
+        # registration loosened after the fact is refused when the unit starts
+        self.start(amd_gpu_spec(args=exact))
+        helper.run_argv("qwen38-27b", **self.paths)
+        entry = self.run / "instances" / "qwen38-27b.json"
+        data = json.loads(entry.read_text())
+        data["args"]["ctx-size"] = 8192
+        entry.write_text(json.dumps(data))
+        with self.assertRaisesRegex(helper.HelperError, r"ctx-size=8192"):
+            helper.run_argv("qwen38-27b", **self.paths)
+
+    def test_external_gpu_work_refuses_even_with_a_valid_permit(self):
+        self.write_handoff()                   # exclusive
         self.start(amd_gpu_spec())              # clean /proc: starts
         self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
         self.calls.clear()
@@ -346,6 +466,795 @@ class AmdHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(helper.HelperError, r"device is held by: docker-proxy pid 500"):
             self.start(amd_gpu_spec())
         self.assertEqual(self.calls, [])
+
+    def test_shared_probe_admits_only_the_recorded_strata_identity(self):
+        self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata", "--serve", "--pack", "/x"], uid=1000,
+                       fds=[str(self.kfd)])
+        self.fake_proc(23327, "python3", ["/home/raytone/.local/share/strata/terminal/python3", "-m", "serve.server"],
+                       uid=1000, fds=[str(self.render)])
+        self.shared_permit([(23352, "/opt/strata/bin/strata"),
+                            (23327, "/home/raytone/.local/share/strata/terminal/python3")])
+        self.start(amd_gpu_spec())              # both recorded Strata processes hold the devices: admitted
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
+        self.calls.clear()
+        # an unrecorded Strata process (not named by the permit) is refused
+        self.fake_proc(23337, "strata-vision-hip", ["/opt/strata/strata-vision-hip", "--mmproj", "/x"], uid=1000)
+        with self.assertRaisesRegex(helper.HelperError, "strata pid 23337"):
+            self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "23337")
+        # same pid, different start time (pid reuse), uid or executable: refused
+        for name, over in (("starttime", {"starttime": 9999}), ("uid", {"uid": 0}),
+                           ("exe", {"exe": "/usr/bin/python3"}),
+                           ("argv0", {"argv": ["/usr/bin/other", "--serve"]})):
+            with self.subTest(name):
+                kw = {"comm": "strata-host", "argv": ["/opt/strata/bin/strata", "--serve", "--pack", "/x"],
+                      "uid": 1000, "starttime": 1234, "fds": [str(self.kfd)]}
+                kw.update(over)
+                self.fake_proc(23352, **kw)
+                with self.assertRaisesRegex(helper.HelperError, "does not match the identity"):
+                    self.start(amd_gpu_spec())
+        self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata", "--serve", "--pack", "/x"], uid=1000,
+                       fds=[str(self.kfd)])
+        # a gpuworks agent or an unknown device holder is refused in shared mode as well
+        self.fake_proc(400, "gpuworks-agent", ["/usr/local/bin/gpuworks-agent", "run"])
+        with self.assertRaisesRegex(helper.HelperError, "gpuworks-agent pid 400"):
+            self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "400")
+        self.fake_proc(500, "docker-proxy", ["docker-proxy"], fds=[str(self.render)])
+        with self.assertRaisesRegex(helper.HelperError, r"device is held by: docker-proxy pid 500"):
+            self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "500")
+        # the identity files of a recorded process must be readable
+        self.fake_proc(23327, "python3", ["/home/raytone/.local/share/strata/terminal/python3", "-m", "serve.server"],
+                       uid=1000, fds=[str(self.render)])
+        (self.proc / "23327" / "status").unlink()
+        with self.assertRaisesRegex(helper.HelperError, "cannot read .* to verify an external GPU identity"):
+            self.start(amd_gpu_spec())
+        self.assertEqual(self.calls, [])
+
+    def test_desktop_identities_are_bound_and_exempt_only_the_render_node(self):
+        # a Hyprland-like display client holding renderD128, bound by (pid, starttime, uid, exe)
+        self.fake_proc(1899, "Hyprland", ["/usr/bin/Hyprland"], uid=1000, starttime=555, fds=[str(self.render)])
+        self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata"], uid=1000, fds=[str(self.kfd)])
+        desktop = {"kind": "desktop", "pid": 1899, "starttime": 555, "uid": 1000, "exe": "/usr/bin/Hyprland"}
+        strata = {"kind": "strata", "pid": 23352, "starttime": 1234, "uid": 1000, "exe": "/opt/strata/bin/strata"}
+        self.write_handoff(mode="shared-probe", external_identities=[strata, desktop])
+        self.start(amd_gpu_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
+        self.calls.clear()
+        # the desktop binding does not authorise the compute device
+        self.fake_proc(1899, "Hyprland", ["/usr/bin/Hyprland"], uid=1000, starttime=555,
+                       fds=[str(self.render), str(self.kfd)])
+        with self.assertRaisesRegex(helper.HelperError, r"device is held by: Hyprland pid 1899"):
+            self.start(amd_gpu_spec())
+        # a desktop pid whose identity changed (pid reused / exec'd) is refused
+        self.fake_proc(1899, "Hyprland", ["/usr/bin/Hyprland"], uid=1000, starttime=999, fds=[str(self.render)])
+        with self.assertRaisesRegex(helper.HelperError, "does not match the identity"):
+            self.start(amd_gpu_spec())
+        self.fake_proc(1899, "other", ["/usr/bin/other"], uid=1000, starttime=555, fds=[str(self.render)])
+        with self.assertRaisesRegex(helper.HelperError, "does not match the identity"):
+            self.start(amd_gpu_spec())
+        # an unbound render holder is refused next to bound desktop clients
+        self.fake_proc(1899, "Hyprland", ["/usr/bin/Hyprland"], uid=1000, starttime=555, fds=[str(self.render)])
+        self.fake_proc(500, "quickshell", ["/usr/bin/quickshell"], uid=1000, fds=[str(self.render)])
+        with self.assertRaisesRegex(helper.HelperError, r"device is held by: quickshell pid 500"):
+            self.start(amd_gpu_spec())
+        # a desktop-bound pid that is running Strata work is not admitted as Strata
+        shutil.rmtree(self.proc / "500")
+        self.fake_proc(1899, "strata-host", ["/opt/strata/bin/strata"], uid=1000, starttime=555,
+                       fds=[str(self.render)])
+        with self.assertRaisesRegex(helper.HelperError, "strata pid 1899"):
+            self.start(amd_gpu_spec())
+        self.assertEqual(self.calls, [])
+
+    def test_start_runs_the_supervisor_with_a_generation_token_and_refuses_without_it(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        self.assertEqual(len(self.watchers), 1)
+        iid, token = self.watchers[0]
+        self.assertEqual(iid, "qwen38-27b")
+        self.assertRegex(token, r"^[0-9a-f]{32}$")
+        entry = self.run / "instances" / "qwen38-27b.json"
+        self.assertEqual((self.run / "qwen38-27b.watch-token").read_text(), token)
+        self.assertEqual((self.run / "qwen38-27b.watch-cap").read_text(), "64")
+        self.assertEqual((self.run / "qwen38-27b.watch-units").read_text().split(),
+                         [f"raytone-watch-qwen38-27b-{token[:8]}.service"])
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
+        self.calls.clear(); self.watchers.clear()
+
+        boom_calls = []
+
+        def boom(iid, token):
+            boom_calls.append(token)
+            raise OSError("systemd-run missing")
+        with self.assertRaisesRegex(helper.HelperError, "could not start the GPU permit supervisor"):
+            self.start(amd_gpu_spec(), watcher_start=boom)
+        self.assertEqual(self.calls[-1], ["stop", "raytone-engine@qwen38-27b.service"])
+        self.assertFalse(entry.exists())
+        self.assertFalse((self.run / "qwen38-27b.watch-token").exists())
+        self.assertFalse((self.run / "qwen38-27b.watch-ready").exists())
+        self.assertFalse((self.run / "qwen38-27b.watch-cap").exists())
+        self.assertEqual(len(boom_calls), 1)                 # stop succeeded: no supervisor restart needed
+        self.calls.clear()
+        # a rollback whose stop fails keeps the registration and token so a later stop can retry,
+        # and asks the supervisor to start again so a live supervisor keeps retrying the stop
+        def failing_stop(args):
+            self.calls.append(args)
+            if args[0] == "start":
+                return
+            raise subprocess.CalledProcessError(1, ["systemctl", *args])
+        with self.assertRaisesRegex(helper.HelperError, "did not stop and a stop-retry callback is running"):
+            self.start(amd_gpu_spec(), watcher_start=boom, systemctl=failing_stop)
+        self.assertTrue(entry.exists() and (self.run / "qwen38-27b.watch-token").exists())
+        self.assertEqual(len(boom_calls), 3)                 # 1 for the failed start + 1 retry for the rollback
+        self.assertEqual(len(self.retries), 1)               # neither stop nor supervisor restart worked: callback
+        self.assertEqual(self.retries[0][0], "qwen38-27b")
+        self.assertEqual(self.retries[0][1], (self.run / "qwen38-27b.watch-token").read_text())
+
+        def clear():
+            for p in (entry, self.run / "qwen38-27b.watch-token", self.run / "qwen38-27b.watch-ready",
+                      self.run / "qwen38-27b.watch-cap", self.run / "qwen38-27b.watch-units"):
+                p.unlink(missing_ok=True)
+        self.calls.clear()
+        self.assertTrue(helper.stop("qwen38-27b", **self.paths))    # the kept state can still be stopped
+        self.assertFalse(entry.exists())
+        self.calls.clear()
+        # a supervisor restart that succeeds in the rollback keeps the engine supervised
+        restarted = []
+
+        def flaky_watch(iid, token):
+            restarted.append((iid, token))
+            if len(restarted) == 1:
+                raise OSError("systemd-run busy")
+        self.retries.clear()
+        with self.assertRaisesRegex(helper.HelperError, "a supervisor was restarted to keep enforcing the stop"):
+            self.start(amd_gpu_spec(), watcher_start=flaky_watch, systemctl=failing_stop)
+        self.assertEqual(len(restarted), 2)
+        self.assertEqual(self.retries, [])                   # the supervisor restart came first and succeeded
+        self.assertTrue(entry.exists() and (self.run / "qwen38-27b.watch-token").exists())
+        clear()
+        # neither the supervisor nor the stop-retry callback can be started: the error says so
+        def bad_retry(iid, token):
+            raise OSError("no launcher")
+        with self.assertRaisesRegex(helper.HelperError, "neither a supervisor nor a stop-retry callback could be started"):
+            self.start(amd_gpu_spec(), watcher_start=boom, systemctl=failing_stop, stop_retry=bad_retry)
+        self.assertTrue(entry.exists())
+        clear()
+        # run-wait rollback goes through the same closure chain
+        self.retries.clear()
+        with self.assertRaisesRegex(helper.HelperError, "did not reach its ExecStart within .* stop-retry callback is running"):
+            self.start(amd_gpu_spec(), watcher_start=boom, systemctl=failing_stop, run_wait=0.01,
+                       sleep=lambda s: None)
+        self.assertEqual(len(self.retries), 1)
+        clear()
+        self.calls.clear()
+        # GPU usage that cannot be read refuses before anything is started or stopped
+        with self.assertRaisesRegex(helper.HelperError, "cannot read the certified GPU usage"):
+            self.start(amd_gpu_spec(), usage=lambda plat: None)
+        self.assertEqual(self.calls, [])
+
+    def test_same_id_replacement_gets_a_new_generation_and_reaps_the_old_supervisor(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        first = self.watchers[0][1]
+        self.calls.clear()
+        old = helper._acquire_run_lock(self.run_lock, "qwen38-27b")
+        helper._RUN_LOCK_FDS.append(old)
+
+        def systemctl(args):
+            self.calls.append(args)
+            if args[0] == "start":
+                helper._RUN_LOCK_FDS.append(helper._acquire_run_lock(self.run_lock, "qwen38-27b"))
+
+        def sleep(_):
+            old.close()
+            helper._RUN_LOCK_FDS.remove(old)
+        self.start(amd_gpu_spec(), systemctl=systemctl, run_wait=1.0, sleep=sleep)
+        second = self.watchers[1][1]
+        self.assertNotEqual(first, second)
+        self.assertEqual((self.run / "qwen38-27b.watch-token").read_text(), second)
+        first_unit = f"raytone-watch-qwen38-27b-{first[:8]}.service"
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"],
+                                      ["start", "raytone-engine@qwen38-27b.service"],
+                                      ["stop", first_unit]])
+
+    def test_cpu_replacement_rotates_the_generation_and_the_old_supervisor_yields(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        first = self.watchers[0][1]
+        entry = self.run / "instances" / "qwen38-27b.json"
+        token_file = self.run / "qwen38-27b.watch-token"
+        self.calls.clear()
+        # the GPU engine holds the run lock; a CPU start with the same id replaces it
+        old = helper._acquire_run_lock(self.run_lock, "qwen38-27b")
+        helper._RUN_LOCK_FDS.append(old)
+
+        def systemctl(args):
+            self.calls.append(args)
+            if args[0] == "stop" and args[1] == "raytone-engine@qwen38-27b.service":
+                old.close()
+                helper._RUN_LOCK_FDS.remove(old)
+        cpu = good(id="qwen38-27b", engine="kokoro", image=CPU_IMG, served_name="qwen38-27b", args={}, env={},
+                   model=SNAPSHOT, port=18010)
+        self.start(cpu, systemctl=systemctl, run_wait=1.0, sleep=lambda s: None)
+        second = token_file.read_text()
+        self.assertNotEqual(first, second)
+        self.assertRegex(second, r"^[0-9a-f]{32}$")
+        self.assertFalse((self.run / "qwen38-27b.watch-cap").exists())
+        self.assertEqual(json.loads(entry.read_text())["engine"], "kokoro")
+        self.assertEqual(self.watchers, [("qwen38-27b", first)])      # no supervisor for the CPU generation
+        # the old GPU supervisor sees the rotated token first and yields without stopping anything
+        self.calls.clear()
+        self.assertIsNone(helper.watch("qwen38-27b", token=first, run_dir=self.run, handoff_path=self.handoff,
+                                       hostname="raytone-gmktec-evox3", platform_probe=lambda: self.plat,
+                                       systemctl=self.calls.append, now=lambda: 1000, sleep=lambda s: None,
+                                       handoff_fstat=root_fstat(),
+                                       usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                                       instance_usage=lambda plat, proc_root, allowed: 0,
+                                       proc_root=self.proc, lock_path=self.lock, max_ticks=2))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(entry.exists())
+        self.assertEqual(token_file.read_text(), second)
+        # the old supervisor's ExecStopPost is a no-op for the CPU generation too
+        self.assertEqual(helper.watch_ended("qwen38-27b", first, **self.paths), "superseded")
+        self.assertTrue(entry.exists())
+        self.assertEqual(token_file.read_text(), second)
+        # stopping the CPU instance cleans the generation markers
+        self.assertTrue(helper.stop("qwen38-27b", **self.paths))
+        self.assertFalse(entry.exists() or token_file.exists())
+
+    def test_stop_retry_loop_persists_until_stopped_or_superseded(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        tok = self.watchers[0][1]
+        entry = self.run / "instances" / "qwen38-27b.json"
+        token_file = self.run / "qwen38-27b.watch-token"
+        self.calls.clear()
+        # systemctl keeps failing past any bounded window: the loop keeps retrying until it works
+        attempts = {"left": 5}
+
+        def flaky(args):
+            self.calls.append(args)
+            if attempts["left"]:
+                attempts["left"] -= 1
+                raise subprocess.CalledProcessError(1, ["systemctl", *args])
+        sleeps = []
+        self.assertEqual(helper.stop_retry_loop("qwen38-27b", tok, run_dir=self.run, systemctl=flaky,
+                                                lock_path=self.lock, sleep=sleeps.append), "stopped")
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(len(sleeps), 5)
+        self.assertFalse(entry.exists() or token_file.exists())
+        # a newer generation takes over while the fallback is retrying: it yields (never stops it)
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        token_file.write_text(tok)
+        self.calls.clear()
+
+        def supersede(_):
+            token_file.write_text("d" * 32)
+
+        def failing(args):
+            self.calls.append(args)
+            raise subprocess.CalledProcessError(1, ["systemctl", *args])
+        self.assertEqual(helper.stop_retry_loop("qwen38-27b", tok, run_dir=self.run, systemctl=failing,
+                                                lock_path=self.lock, sleep=supersede), "superseded")
+        self.assertTrue(entry.exists())
+        self.assertEqual(token_file.read_text(), "d" * 32)
+        # the registration vanishes while retrying: nothing left to stop
+        token_file.write_text(tok)
+        def vanish(_):
+            entry.unlink()
+        self.assertEqual(helper.stop_retry_loop("qwen38-27b", tok, run_dir=self.run, systemctl=failing,
+                                                lock_path=self.lock, sleep=vanish), "gone")
+        # transient token unread inside the generation check: not a superseded generation -> retry
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        token_file.write_text(tok)
+        self.calls.clear()
+        real_read = helper._read_text
+        reads = {"n": 0}
+
+        def flaky_read(path):
+            if pathlib.Path(path) == token_file:
+                reads["n"] += 1
+                if reads["n"] == 2:
+                    return None
+            return real_read(path)
+        sleeps = []
+        with patch.object(helper, "_read_text", side_effect=flaky_read):
+            self.assertEqual(helper.stop_retry_loop("qwen38-27b", tok, run_dir=self.run, systemctl=self.calls.append,
+                                                    lock_path=self.lock, sleep=sleeps.append), "stopped")
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        self.assertEqual(sleeps, [1.0])
+        self.assertFalse(entry.exists() or token_file.exists())
+        # a registration without any token is never stopped unverified; the loop keeps waiting
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        token_file.unlink(missing_ok=True)
+        self.calls.clear()
+        self.assertIsNone(helper.stop_retry_loop("qwen38-27b", tok, run_dir=self.run, systemctl=failing,
+                                                 lock_path=self.lock, sleep=lambda s: None, max_cycles=2))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(entry.exists())
+
+    def test_default_stop_retry_runs_the_watch_ended_callback_detached(self):
+        seen = []
+        helper._default_stop_retry("qwen38-27b", "c" * 32, popen=lambda argv, **kw: seen.append((argv, kw)))
+        self.assertEqual(seen[0][0], ["/usr/lib/raytone-models/raytone-models-helper", "stop-retry",
+                                      "qwen38-27b", "c" * 32])
+        self.assertTrue(seen[0][1]["start_new_session"])
+        self.assertIs(seen[0][1]["stdin"], subprocess.DEVNULL)
+
+    def test_a_refused_replacement_leaves_the_running_instance_untouched(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        self.calls.clear()
+        old = helper._acquire_run_lock(self.run_lock, "qwen38-27b")
+        helper._RUN_LOCK_FDS.append(old)
+        self.fake_proc(800, "raytone-engine", ["docker", "run"], fds=[str(self.render)])
+        # same id, arguments outside the permit: refused BEFORE the old instance is stopped
+        looser = {"model-file": "Qwen3-0.6B-Q4_K_M.gguf", "ctx-size": 65536, "n-gpu-layers": 999,
+                  "flash-attn": "on", "jinja": True}
+        with self.assertRaisesRegex(helper.HelperError, r"ctx-size=65536"):
+            self.start(amd_gpu_spec(args=looser))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+        self.assertTrue((self.run / "instances" / "qwen38-27b.json").exists())
+        # an expired permit is also refused without touching the running instance
+        self.write_handoff(expires=999)
+        with self.assertRaisesRegex(helper.HelperError, "expired"):
+            self.start(amd_gpu_spec())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+
+    def test_allowed_holder_identity_is_rechecked_at_the_device_scan(self):
+        ident = helper.ExternalIdentity("strata", 23352, 1234, 1000, "/opt/strata/bin/strata")
+        self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata"], uid=1000, fds=[str(self.kfd)])
+        self.assertEqual(helper.device_holders([str(self.kfd)], self.proc, allowed={23352: ident}), [])
+        for name, over in (("starttime", {"starttime": 7777}), ("uid", {"uid": 0}),
+                           ("exe", {"exe": "/usr/bin/other"})):
+            with self.subTest(name):
+                self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata"], uid=over.get("uid", 1000),
+                               starttime=over.get("starttime", 1234), exe=over.get("exe"), fds=[str(self.kfd)])
+                with self.assertRaisesRegex(helper.HelperError, "does not match the identity"):
+                    helper.device_holders([str(self.kfd)], self.proc, allowed={23352: ident})
+        # an allowed pid's fd table is still scanned: unreadable is an error, not a skip
+        self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata"], uid=1000, fds=[str(self.kfd)])
+        os.chmod(self.proc / "23352" / "fd", 0)
+        try:
+            with self.assertRaisesRegex(helper.HelperError, "cannot read"):
+                helper.device_holders([str(self.kfd)], self.proc, allowed={23352: ident})
+        finally:
+            os.chmod(self.proc / "23352" / "fd", 0o755)
+        # an allowed identity that is not holding the device is not a holder
+        self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata"], uid=1000)
+        self.assertEqual(helper.device_holders([str(self.kfd)], self.proc, allowed={23352: ident}), [])
+        # an unlisted process with the same Strata name holding the device is not exempt
+        self.fake_proc(700, "strata-host", ["worker"], uid=1000, fds=[str(self.kfd)])
+        got = helper.device_holders([str(self.kfd)], self.proc, allowed={23352: ident})
+        self.assertEqual([(h["pid"], h["comm"]) for h in got], [(700, "strata-host")])
+        # through the full shared-probe check: a same-name device holder whose cmdline cannot name
+        # it to the user scan (empty) is still refused by the device scan
+        self.shared_permit([(23352, "/opt/strata/bin/strata")])
+        (self.proc / "700" / "cmdline").write_bytes(b"")
+        handoff = helper.load_handoff(self.handoff, fstat=root_fstat())
+        with self.assertRaisesRegex(helper.HelperError, r"device is held by: strata-host pid 700"):
+            helper._check_external(handoff, self.plat, proc_root=self.proc, kfd_node=self.kfd)
+
+    def test_identity_reading_handles_odd_comm_and_unreadable_exe(self):
+        self.fake_proc(900, "strata (gpu) name", ["/opt/strata/bin/strata", "--serve"], uid=1000, starttime=4242)
+        self.assertEqual(helper._proc_identity_now(self.proc / "900"), (1000, "/opt/strata/bin/strata", 4242))
+        (self.proc / "900" / "exe").unlink()
+        with self.assertRaisesRegex(helper.HelperError, "cannot read .* to verify an external GPU identity"):
+            helper._proc_identity_now(self.proc / "900")
+        shutil.rmtree(self.proc / "900")
+        self.assertIsNone(helper._proc_identity_now(self.proc / "900"))   # gone process: None, not an error
+
+    def test_s1_profile_admits_only_the_s1_probe_and_caps_n_predict(self):
+        s1_args = {"ctx-size": 512, "n-gpu-layers": 99, "parallel": 1, "batch-size": 32, "ubatch-size": 32,
+                   "flash-attn": "off", "jinja": True}
+        self.write_handoff(profile={"args": s1_args, "memory_gib": 8, "max_tokens": 32})
+        exact = {"model-file": "Qwen3-0.6B-Q4_K_M.gguf", **s1_args}
+        self.start(amd_gpu_spec(args=exact, memory_gib=8))
+        argv = helper.run_argv("qwen38-27b", **self.paths)
+        self.assertEqual(argv[-2:], ["--n-predict", "32"])
+        self.assertIn("llama-server-guard", argv)
+        self.assertNotIn("llama-server", argv)
+        self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+        for name, over, regex in (("ctx", dict(args={**exact, "ctx-size": 1024}), r"ctx-size=1024"),
+                                  ("parallel", dict(args={**exact, "parallel": 2}), r"parallel=2"),
+                                  ("batch", dict(args={**exact, "batch-size": 64}), r"batch-size=64"),
+                                  ("layers", dict(args={**exact, "n-gpu-layers": 100}), r"n-gpu-layers=100"),
+                                  ("memory", dict(memory_gib=9), "memory_gib 9")):
+            with self.subTest(name):
+                d = amd_gpu_spec(args=dict(exact), memory_gib=8)
+                d.update(over)
+                with self.assertRaisesRegex(helper.HelperError, regex):
+                    self.start(d)
+
+    def test_instance_gpu_usage_attributes_clients_and_refuses_ambiguity(self):
+        def fdinfo(cid, gtt, pdev="0000:66:00.0"):
+            return f"drm-driver:\tamdgpu\ndrm-client-id:\t{cid}\ndrm-pdev:\t{pdev}\ndrm-total-gtt:\t{gtt} KiB\n"
+        # our engine's render-node client: 600 MiB, counted
+        self.fake_proc(800, "llama-server", ["llama-server"], fds=[str(self.kfd), "/dev/dri/renderD128"],
+                       fdinfo={"4": fdinfo(43, 614400)})
+        self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc), 614400 * 1024)
+        # a Strata client named by the permit (verified identity) is excluded
+        ident = helper.ExternalIdentity("strata", 23352, 1234, 1000, "/opt/strata/bin/strata")
+        self.fake_proc(23352, "strata", ["/opt/strata/bin/strata"], uid=1000, fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": fdinfo(41, 33554432)})
+        allowed = {23352: ident}
+        self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed), 614400 * 1024)
+        # the same DRM client seen in a second process is counted once (grouped by client id)
+        self.fake_proc(801, "llama-server", ["llama-server"], fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": fdinfo(43, 614400)})
+        self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed), 614400 * 1024)
+        # a client shared between the allowed Strata pid and another process is unattributable
+        self.fake_proc(700, "worker", ["worker"], fds=["/dev/dri/renderD128"], fdinfo={"3": fdinfo(41, 33554432)})
+        self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed))
+        shutil.rmtree(self.proc / "700")
+        # a DRM fd whose fdinfo is missing or has no drm-total-gtt: unattributable
+        self.fake_proc(802, "worker", ["worker"], fds=["/dev/dri/renderD128"])
+        self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed))
+        self.fake_proc(802, "worker", ["worker"], fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": "drm-client-id:\t44\ndrm-pdev:\t0000:66:00.0\n"})
+        self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed))
+        # a DRM descriptor whose fdinfo does not name its device (driver is still amdgpu) is not
+        # assumed to be another card; likewise one without a driver
+        self.fake_proc(802, "worker", ["worker"], fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": "drm-driver:\tamdgpu\ndrm-client-id:\t44\ndrm-total-gtt:\t44 KiB\n"})
+        self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed))
+        self.fake_proc(802, "worker", ["worker"], fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": "drm-pdev:\t0000:66:00.0\ndrm-client-id:\t44\ndrm-total-gtt:\t44 KiB\n"})
+        self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed))
+        # another PCI device's client is ignored; a non-DRM fd is not read as fdinfo
+        self.fake_proc(23352, "strata", ["/opt/strata/bin/strata"], uid=1000, fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": fdinfo(41, 33554432)})
+        self.fake_proc(802, "worker", ["worker"], fds=["/dev/null", "/dev/dri/renderD129"],
+                       fdinfo={"4": fdinfo(45, 999999, pdev="0000:67:00.0")})
+        self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed), 614400 * 1024)
+        # unreadable fd table of a live process, or an unreadable proc root: unattributable
+        os.chmod(self.proc / "800" / "fd", 0)
+        try:
+            self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed))
+        finally:
+            os.chmod(self.proc / "800" / "fd", 0o755)
+        self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc / "missing"))
+        # the allowed pid changed identity: unattributable, never zero (last, so it masks nothing)
+        self.fake_proc(23352, "strata", ["/opt/strata/bin/strata"], uid=0, fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": fdinfo(41, 33554432)})
+        self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed))
+
+    def test_watch_supervisor_enforces_permit_expiry_revocation_and_budgets(self):
+        spec_json = spec.load(amd_gpu_spec()).to_json()
+        reg = self.run / "instances"
+        reg.mkdir(parents=True, exist_ok=True)
+        entry = reg / "qwen38-27b.json"
+        tok = "a" * 32
+        report = self.run / f"qwen38-27b.{tok[:8]}.watch.json"
+        ready = self.run / "qwen38-27b.watch-ready"
+        token_file = self.run / "qwen38-27b.watch-token"
+        cap_file = self.run / "qwen38-27b.watch-cap"
+
+        def run_watch(**over):
+            self.calls.clear()
+            if report.exists():
+                report.unlink()
+            entry.write_text(spec_json)
+            token_file.write_text(tok)
+            cap_file.write_text("64")
+            t = {"v": 1000}
+            kw = dict(token=tok, run_dir=self.run, handoff_path=self.handoff,
+                      hostname="raytone-gmktec-evox3", platform_probe=lambda: self.plat, systemctl=self.calls.append,
+                      now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
+                      handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                      instance_usage=lambda plat, proc_root, allowed: self.instance_used,
+                      proc_root=self.proc, lock_path=self.lock, max_ticks=8)
+            kw.update(over)
+            return helper.watch("qwen38-27b", **kw)
+
+        self.write_handoff()
+        # normal end: the engine exits and its ExecStopPost unregisters it; the supervisor writes
+        # the ready marker on its first good tick and returns None without stopping anything
+        def unregister(s):
+            entry.unlink()
+        self.assertIsNone(run_watch(max_ticks=4, sleep=unregister))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(ready.read_text(), tok)
+        self.assertFalse(report.exists())
+        # a newer generation's token supersedes this supervisor: it yields without touching anything
+        def supersede(s):
+            token_file.write_text("b" * 32)
+        self.assertIsNone(run_watch(max_ticks=4, sleep=supersede))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(entry.exists())
+        self.assertEqual(json.loads(entry.read_text())["id"], "qwen38-27b")
+
+        def expect(reason, **over):
+            self.calls.clear()
+            if ready.exists():
+                ready.unlink()
+            got = run_watch(**over)
+            self.assertEqual(got, reason)
+            self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+            self.assertFalse(entry.exists())                     # two-phase stop removed the registration
+            self.assertFalse(token_file.exists())
+            self.assertFalse(ready.exists())
+            self.assertFalse(cap_file.exists())
+            self.assertEqual(json.loads(report.read_text())["stopped_reason"], reason)
+            self.assertEqual(json.loads(report.read_text())["token"], tok)
+
+        # a first tick that already fails stops the engine and never writes the ready marker
+        self.write_handoff(expires=950)
+        self.calls.clear()
+        if ready.exists():
+            ready.unlink()
+        self.assertEqual(run_watch(max_ticks=2), "the GPU permit expired")
+        self.assertFalse(ready.exists())
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        # permit expiry while the engine runs (expires 1250; ticks at 1000, 1100, ...)
+        self.write_handoff(expires=1250)
+        expect("the GPU permit expired")
+        # permit removed (revoked)
+        self.write_handoff()
+        self.handoff.unlink()
+        expect("the GPU permit is removed or invalid")
+        # permit replaced so it no longer admits the registered instance
+        self.write_handoff()
+        def rewrite(s):
+            self.write_handoff(profile={"memory_gib": 1})
+        expect("memory_gib 64 is outside the GPU permit qwen3-probe (max 1)", sleep=rewrite)
+        # a permit that only tightens max_tokens: the running guard still enforces the old cap
+        self.write_handoff()
+        def tighten_cap(s):
+            self.write_handoff(profile={"max_tokens": 16})
+        expect("the GPU permit changed the generation cap; the running engine enforces the cap it was started with (64)",
+               sleep=tighten_cap)
+        # the instance's attributed GPU memory over the 2 GiB budget (Strata freeing GTT cannot mask it)
+        self.write_handoff()
+        expect("the instance's attributed GPU usage 3221225472 B is over the 2 GiB budget",
+               instance_usage=lambda plat, proc_root, allowed: 3 * (1 << 30))
+        # attributed usage that cannot be determined is never zero
+        self.write_handoff()
+        expect("the GPU usage of this instance cannot be attributed",
+               instance_usage=lambda plat, proc_root, allowed: None)
+        # GTT free pool under the 32 GiB floor
+        self.write_handoff()
+        expect("GTT free 32212254720 B is under the 32 GiB floor",
+               usage=lambda plat: (40 * (1 << 30), 10 * (1 << 30), self.mem_avail))
+        # host MemAvailable under the 32 GiB floor
+        self.write_handoff()
+        expect("host MemAvailable 30064771072 B is under the 32 GiB floor",
+               usage=lambda plat: (self.gtt_total, self.gtt_used, 28 * (1 << 30)))
+        # telemetry unreadable
+        self.write_handoff()
+        expect("the GPU telemetry cannot be read", usage=lambda plat: None)
+        # deadline from start (300 s)
+        self.write_handoff(expires=5000)
+        expect("the permit deadline of 300 s has passed")
+        # a supervisor that cannot probe the platform fails closed and stops the engine
+        self.write_handoff()
+        def boom_plat():
+            raise RuntimeError("sysfs gone")
+        expect("the platform cannot be probed: sysfs gone", platform_probe=boom_plat)
+        # a failing stop keeps the state and is retried on the next tick
+        self.write_handoff(expires=950)
+        if ready.exists():
+            ready.unlink()
+        self.calls.clear()
+        attempts = {"left": 1}
+        def flaky(args):
+            self.calls.append(args)
+            if attempts["left"]:
+                attempts["left"] -= 1
+                raise subprocess.CalledProcessError(1, ["systemctl", *args])
+        self.assertEqual(run_watch(max_ticks=3, systemctl=flaky), "the GPU permit expired")
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"],
+                                      ["stop", "raytone-engine@qwen38-27b.service"]])
+        self.assertFalse(entry.exists() or token_file.exists())
+
+    def test_default_watcher_is_a_transient_systemd_unit_with_a_ready_handshake(self):
+        tok = "0123456789abcdef0123456789abcdef"
+        seen = []
+        self.run.mkdir(parents=True, exist_ok=True)
+        ready = self.run / "qwen38-27b.watch-ready"
+
+        class R:
+            def __init__(self, rc, err=""):
+                self.returncode, self.stdout, self.stderr = rc, "", err
+
+        def run(argv, **kw):
+            seen.append(argv)
+            if len(seen) == 1:
+                ready.write_text(tok)          # the supervisor reports ready for this token
+            return R(1, "Failed to start transient service unit") if len(seen) > 1 else R(0)
+        helper._default_watcher_start("qwen38-27b", tok, run_dir=self.run, run=run, sleep=lambda s: None,
+                                      monotonic=lambda: 0.0)
+        self.assertEqual(seen[0], ["systemd-run", "--quiet", "--collect",
+                                   "--unit=raytone-watch-qwen38-27b-01234567.service",
+                                   "--description=Raytone Models GPU permit supervisor",
+                                   "-p", f"ExecStopPost=/usr/lib/raytone-models/raytone-models-helper "
+                                         f"watch-ended qwen38-27b {tok}",
+                                   "/usr/lib/raytone-models/raytone-models-helper", "watch", "qwen38-27b",
+                                   "--token", tok])
+        with self.assertRaisesRegex(helper.HelperError, "systemd-run failed"):
+            helper._default_watcher_start("qwen38-27b", tok, run_dir=self.run, run=run, sleep=lambda s: None,
+                                          monotonic=lambda: 0.0)
+
+        def mono(*seq):
+            it = iter(seq)
+            return lambda: next(it)
+
+        def run_ok(argv, **kw):
+            seen.append(argv)
+            return R(0)
+        # systemd-run succeeds but the supervisor never reports ready: the handshake times out
+        ready.unlink()
+        with self.assertRaisesRegex(helper.HelperError, "did not become ready within 15s"):
+            helper._default_watcher_start("qwen38-27b", tok, run_dir=self.run, run=run_ok, sleep=lambda s: None,
+                                          monotonic=mono(0.0, 0.5, 20.0), ready_timeout=15.0)
+        # a stale ready marker of another generation does not satisfy the handshake
+        ready.write_text("f" * 32)
+        with self.assertRaisesRegex(helper.HelperError, "did not become ready within 15s"):
+            helper._default_watcher_start("qwen38-27b", tok, run_dir=self.run, run=run_ok, sleep=lambda s: None,
+                                          monotonic=mono(0.0, 0.5, 20.0), ready_timeout=15.0)
+
+    def test_stop_is_two_phase_and_generation_checked(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        tok = self.watchers[0][1]
+        entry = self.run / "instances" / "qwen38-27b.json"
+        token_file = self.run / "qwen38-27b.watch-token"
+        ready = self.run / "qwen38-27b.watch-ready"
+        ready.write_text(tok)
+        self.calls.clear()
+        # wrong generation: nothing is stopped or removed
+        self.assertFalse(helper.stop("qwen38-27b", **self.paths, expected_token="b" * 32))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(entry.exists() and token_file.exists() and ready.exists())
+        # a failing systemctl stop keeps the registration and the token for a retry
+        def failing(args):
+            self.calls.append(args)
+            raise subprocess.CalledProcessError(1, ["systemctl", *args])
+        with self.assertRaises(subprocess.CalledProcessError):
+            helper.stop("qwen38-27b", **{**self.paths, "systemctl": failing})
+        self.assertTrue(entry.exists() and token_file.exists() and ready.exists())
+        self.calls.clear()
+        # matching generation: the unit is stopped first, then the files go
+        self.assertTrue(helper.stop("qwen38-27b", **self.paths, expected_token=tok))
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        self.assertFalse(entry.exists() or token_file.exists() or ready.exists())
+
+    def test_watch_ended_stops_only_its_own_generation(self):
+        self.write_handoff()
+        self.start(amd_gpu_spec())
+        tok = self.watchers[0][1]
+        entry = self.run / "instances" / "qwen38-27b.json"
+        token_file = self.run / "qwen38-27b.watch-token"
+        ready = self.run / "qwen38-27b.watch-ready"
+        ready.write_text(tok)
+        self.calls.clear()
+        # a newer generation owns the registration: the old callback is a no-op
+        self.assertEqual(helper.watch_ended("qwen38-27b", "b" * 32, **self.paths), "superseded")
+        self.assertEqual(self.calls, [])
+        self.assertTrue(entry.exists() and token_file.exists())
+        # the registered generation lost its supervisor: the engine is stopped and the state removed
+        self.assertEqual(helper.watch_ended("qwen38-27b", tok, **self.paths), "stopped")
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        self.assertFalse(entry.exists() or token_file.exists() or ready.exists())
+        # normal exit (the instance already unregistered itself): only this generation's files go
+        ready.write_text(tok)
+        token_file.write_text(tok)
+        (self.run / "qwen38-27b.watch-cap").write_text("64")
+        self.assertEqual(helper.watch_ended("qwen38-27b", tok, **self.paths), "clean")
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        self.assertFalse(ready.exists() or token_file.exists() or (self.run / "qwen38-27b.watch-cap").exists())
+        # the same clean-up is refused when the registration exists without any generation token
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        with self.assertRaisesRegex(helper.HelperError, "no generation token"):
+            helper.watch_ended("qwen38-27b", tok, **self.paths)
+        self.assertTrue(entry.exists())                       # never stopped without a generation proof
+        entry.unlink()
+        # a failing systemctl stop is retried while the callback still owns the generation
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        token_file.write_text(tok)
+        self.calls.clear()
+        attempts = {"left": 1}
+
+        def flaky(args):
+            self.calls.append(args)
+            if attempts["left"]:
+                attempts["left"] -= 1
+                raise subprocess.CalledProcessError(1, ["systemctl", *args])
+        sleeps = []
+        self.assertEqual(helper.watch_ended("qwen38-27b", tok, **{**self.paths, "systemctl": flaky,
+                                                                    "sleep": sleeps.append}), "stopped")
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]] * 2)
+        self.assertEqual(sleeps, [0.5])
+        self.assertFalse(entry.exists() or token_file.exists())
+        # transient token unread inside the generation check: retried, not taken as superseded
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        token_file.write_text(tok)
+        self.calls.clear()
+        real_read = helper._read_text
+        reads = {"n": 0}
+
+        def flaky_read(path):
+            if pathlib.Path(path) == token_file:
+                reads["n"] += 1
+                if reads["n"] == 2:
+                    return None
+            return real_read(path)
+        sleeps = []
+        with patch.object(helper, "_read_text", side_effect=flaky_read):
+            self.assertEqual(helper.watch_ended("qwen38-27b", tok, **{**self.paths, "sleep": sleeps.append,
+                                                                     "monotonic": iter([0.0, 0.1, 1.0]).__next__}),
+                             "stopped")
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        self.assertEqual(sleeps, [0.5])
+        self.assertFalse(entry.exists() or token_file.exists())
+        # gate contention: the callback waits while a start holds the gate, then stops
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        token_file.write_text(tok)
+        held = open(self.lock, "a+")
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sleeps = []
+
+        def release(s):
+            sleeps.append(s)
+            fcntl.flock(held, fcntl.LOCK_UN)
+            held.close()
+        self.calls.clear()
+        self.assertEqual(helper.watch_ended("qwen38-27b", tok, **{**self.paths, "sleep": release}), "stopped")
+        self.assertEqual(sleeps, [0.5])
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        # the wait is bounded: with the gate held past wait_s the callback fails loudly instead of
+        # returning silently (the engine stays registered for a retry)
+        entry.write_text(spec.load(amd_gpu_spec()).to_json())
+        token_file.write_text(tok)
+        held = open(self.lock, "a+")
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(helper.HelperError, "GPU gate"):
+                helper.watch_ended("qwen38-27b", tok, **{**self.paths, "sleep": lambda s: None,
+                                                         "monotonic": iter([0.0, 1.0]).__next__, "wait_s": 0.5})
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            held.close()
+        self.assertTrue(entry.exists())
+
+    def test_watch_attributes_only_strata_as_excluded(self):
+        # shared-probe permit with a Strata identity and a desktop identity: the supervisor's
+        # attribution may only exclude the Strata pid; desktop clients stay in the instance budget
+        spec_json = spec.load(amd_gpu_spec()).to_json()
+        reg = self.run / "instances"
+        reg.mkdir(parents=True, exist_ok=True)
+        (reg / "qwen38-27b.json").write_text(spec_json)
+        tok = "c" * 32
+        (self.run / "qwen38-27b.watch-token").write_text(tok)
+        (self.run / "qwen38-27b.watch-cap").write_text("64")
+        self.write_handoff(mode="shared-probe", external_identities=[
+            {"kind": "strata", "pid": 23352, "starttime": 1234, "uid": 1000, "exe": "/opt/strata/bin/strata"},
+            {"kind": "desktop", "pid": 1899, "starttime": 555, "uid": 1000, "exe": "/usr/bin/Hyprland"}])
+        seen = {}
+
+        def inst(plat, proc_root, allowed):
+            seen["allowed"] = sorted(allowed)
+            return 0
+        self.assertEqual(helper.watch("qwen38-27b", token=tok, run_dir=self.run, handoff_path=self.handoff,
+                                      hostname="raytone-gmktec-evox3", platform_probe=lambda: self.plat,
+                                      systemctl=self.calls.append, now=lambda: 1000, sleep=lambda s: None,
+                                      handoff_fstat=root_fstat(),
+                                      usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                                      instance_usage=inst, proc_root=self.proc, lock_path=self.lock,
+                                      max_ticks=1), None)
+        self.assertEqual(seen["allowed"], [23352])
+
+    def test_helper_watch_command_line(self):
+        a = helper.parse_args(["watch", "qwen38-27b", "--token", "a" * 32])
+        self.assertEqual((a.command, a.id, a.token), ("watch", "qwen38-27b", "a" * 32))
+        b = helper.parse_args(["watch-ended", "qwen38-27b", "a" * 32])
+        self.assertEqual((b.command, b.id, b.token), ("watch-ended", "qwen38-27b", "a" * 32))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            helper.parse_args(["watch", "qwen38-27b"])
+
 
     def test_unreadable_proc_or_fd_table_refuses(self):
         self.write_handoff()
@@ -364,6 +1273,8 @@ class AmdHelperTests(unittest.TestCase):
         self.assertIn(f"--device={self.render}", argv)
         self.assertNotIn("--device=nvidia.com/gpu=all", argv)
         self.assertIn(DIGEST, argv)
+        # the permit's generation cap is passed to llama-server as its default --n-predict
+        self.assertEqual(argv[-2:], ["--n-predict", "64"])
         # ExecStart re-checks the opt-in
         with self.assertRaisesRegex(helper.HelperError, "disabled"):
             helper.run_argv("qwen38-27b", **{**self.paths, "policy_loader": lambda: platform_mod.Policy(False)})
@@ -419,8 +1330,11 @@ class AmdHelperTests(unittest.TestCase):
             shutil.rmtree(self.proc / "800")
         self.start(amd_gpu_spec(), systemctl=systemctl, run_wait=1.0, sleep=sleep)
         self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"],
-                                      ["start", "raytone-engine@qwen38-27b.service"]])
+                                      ["start", "raytone-engine@qwen38-27b.service"],
+                                      ["stop", f"raytone-watch-qwen38-27b-{self.watchers[0][1][:8]}.service"]])
         self.assertEqual(helper._run_lock_info(self.run_lock), "qwen38-27b")
+        self.assertEqual(self.watchers[1][0], "qwen38-27b")
+        self.assertNotEqual(self.watchers[0][1], self.watchers[1][1])
 
     def test_replacement_that_never_releases_the_device_is_refused(self):
         self.write_handoff()
@@ -508,15 +1422,14 @@ class AmdHelperTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_handoff_file_must_be_root_owned_and_not_group_writable(self):
-        self.handoff.write_text(json.dumps({"host": "h", "pci_bdf": "0000:66:00.0", "confirmed_by": "l",
-                                            "expires": 5, "gw_drain": True, "strata_stopped": True}))
+        self.write_handoff()
         self.assertIsNotNone(helper.load_handoff(self.handoff, fstat=root_fstat()))
         self.assertIsNotNone(helper.load_handoff(self.handoff, fstat=root_fstat(mode=0o600)))
         for fstat in (root_fstat(uid=1000), root_fstat(mode=0o664), root_fstat(mode=0o646),
                       root_fstat(kind=stat.S_IFDIR | 0o755)):
             self.assertIsNone(helper.load_handoff(self.handoff, fstat=fstat))
         self.assertIsNone(helper.load_handoff(self.handoff.parent / "missing", fstat=root_fstat()))
-        self.handoff.write_text(json.dumps({"host": "h", "expires": 5}))
+        self.handoff.write_text(json.dumps({"schema": 2, "host": "h", "expires": 5}))
         self.assertIsNone(helper.load_handoff(self.handoff, fstat=root_fstat()))
         if os.name == "posix":
             link = self.handoff.parent / "link.json"

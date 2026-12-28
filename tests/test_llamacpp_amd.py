@@ -1,6 +1,8 @@
 """The AMD gfx1151 llama.cpp (ROCm/HIP) engine image: the Spark llama.cpp commit, built for
 gfx1151 from the ROCm development image by scripts/build-engine llamacpp-amd-gfx1151."""
+import json
 import pathlib
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -91,6 +93,14 @@ class AmdLlamaCppDockerfileTests(unittest.TestCase):
         self.assertIn("org.raytone.models.platform=amd-gfx1151", joined)
         self.assertIn("ENTRYPOINT []", joined)
 
+    def test_runtime_carries_the_generation_guard(self):
+        joined = "\n".join(self.instructions)
+        self.assertIn("COPY server_guard.py /usr/local/bin/llama-server-guard", joined)
+        chmod = self.instruction("chmod 0755 /usr/local/bin/llama-server-guard")
+        self.assertIn("python3 -I -c", chmod)
+        self.assertLess(joined.index("COPY --from=build"), joined.index("COPY server_guard.py"))
+        self.assertLess(joined.index("COPY server_guard.py"), joined.index("RUN ldd /usr/local/bin/llama-server"))
+
     def test_apt_mirror_override_is_checked_and_runs_before_apt(self):
         self.assertIn("ARG APT_MIRROR=", self.instructions)
         apt = self.instruction("apt-get install -y --no-install-recommends curl")
@@ -105,6 +115,262 @@ class AmdLlamaCppDockerfileTests(unittest.TestCase):
         plain = "\n".join(i for i in self.instructions if "sed -i" not in i and "grep" not in i and "echo" not in i)
         self.assertNotIn("archive.ubuntu.com", plain)
         self.assertNotIn("security.ubuntu.com", plain)
+
+
+def _guard():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("llama_server_guard", ROOT / "engines/llamacpp/server_guard.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+GUARD = _guard()
+
+
+class GuardArgvAndClampTests(unittest.TestCase):
+    def test_cap_and_port_come_from_the_server_arguments(self):
+        self.assertEqual(GUARD.parse_cap(["llama-server", "-m", "x", "--n-predict", "32"]), 32)
+        self.assertEqual(GUARD.parse_cap(["--predict", "7", "--n-predict=9"]), 9)
+        self.assertEqual(GUARD.parse_cap(["-n", "16"]), 16)
+        for bad in ([], ["--n-predict"], ["--n-predict", "0"], ["--n-predict", "-1"], ["-n", "x"]):
+            self.assertIsNone(GUARD.parse_cap(bad), bad)
+        self.assertEqual(GUARD.parse_port(["--port", "8000"]), 8000)
+        self.assertEqual(GUARD.parse_port(["--port=9000"]), 9000)
+        self.assertEqual(GUARD.parse_port([]), 8000)
+        self.assertEqual(GUARD.parse_port(["--port", "notaport"]), 8000)
+
+    def test_child_argv_moves_the_server_to_loopback_and_an_internal_port(self):
+        argv = ["-m", "/hf/m.gguf", "--host", "0.0.0.0", "--port", "8000", "--n-predict", "32", "--jinja"]
+        self.assertEqual(GUARD.build_child_argv(argv, 12345),
+                         ["-m", "/hf/m.gguf", "--host", "127.0.0.1", "--port", "12345", "--n-predict", "32", "--jinja"])
+        self.assertEqual(GUARD.build_child_argv(["--host=0.0.0.0", "--port=8000"], 7),
+                         ["--host=127.0.0.1", "--port=7"])
+        self.assertEqual(GUARD.build_child_argv(["-m", "x"], 9), ["-m", "x", "--port", "9", "--host", "127.0.0.1"])
+
+    def test_every_generation_length_field_is_clamped(self):
+        for key in ("max_tokens", "max_completion_tokens", "n_predict", "max_output_tokens"):
+            for value in (64, -1, 10 ** 9, "64", 3.5, True, None, [1]):
+                body, err = GUARD.clamp_payload(json.dumps({"model": "m", key: value}).encode(), 32)
+                self.assertIsNone(err)
+                self.assertEqual(json.loads(body)[key], 32, (key, value))
+            for value in (0, 1, 32):
+                body, err = GUARD.clamp_payload(json.dumps({key: value}).encode(), 32)
+                self.assertEqual(json.loads(body)[key], value)
+        # no generation field: left absent, the server's own --n-predict remains the default
+        raw = json.dumps({"model": "m", "messages": []}).encode()
+        self.assertEqual(GUARD.clamp_payload(raw, 32), (raw, None))
+        # malformed or non-object bodies on a generation route are rejected, never forwarded
+        for bad in (b"{", b"", b"\xff\xfe", b"[1,2]", b'"x"'):
+            body, err = GUARD.clamp_payload(bad, 32)
+            self.assertIsNone(body)
+            self.assertTrue(err and err.startswith("llama-server-guard:"), (bad, err))
+
+    def test_routes_are_normalised_against_aliases_and_traversal(self):
+        self.assertEqual(GUARD.normalise_path("/v1/chat/completions/?x=1"), "/v1/chat/completions")
+        self.assertEqual(GUARD.normalise_path("//v1//chat//completions//"), "/v1/chat/completions")
+        self.assertEqual(GUARD.normalise_path("/v1/completions#frag"), "/v1/completions")
+        self.assertIsNone(GUARD.normalise_path("/v1/../etc/passwd"))
+        self.assertIsNone(GUARD.normalise_path("v1/chat/completions"))
+        self.assertNotIn("/v1/chat/completions/x", GUARD.GENERATION_ROUTES)
+        self.assertNotIn("/slots/0", GUARD.GENERATION_ROUTES | GUARD.PASSTHROUGH_WRITE_ROUTES)
+
+
+class GuardProxyTests(unittest.TestCase):
+    """A fake llama-server on loopback behind the guard's real proxy server."""
+
+    def setUp(self):
+        import http.server
+        import socketserver
+        import threading
+        self.seen = []
+        seen = self.seen
+
+        class Backend(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def _read(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return self.rfile.read(n) if n else b""
+
+            def _echo(self):
+                body = self._read()
+                seen.append((self.command, self.path, self.headers.get("Content-Type"), body))
+                out = json.dumps({"got": json.loads(body) if body else None}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            do_POST = _echo
+
+            def do_GET(self):
+                seen.append(("GET", self.path, None, b""))
+                if self.path == "/stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    first = b'data: {"a": 1}\n\n'
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(first), first))
+                    self.wfile.flush()
+                    self.server.release.wait(10)      # hold the rest until the client saw the first piece
+                    for piece in (b'data: {"a": 2}\n\n', b"data: [DONE]\n\n"):
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(piece), piece))
+                        self.wfile.flush()
+                        time.sleep(0.02)
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                out = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+        self.backend = S(("127.0.0.1", 0), Backend)
+        self.backend.release = threading.Event()
+        threading.Thread(target=self.backend.serve_forever, daemon=True).start()
+        self.guard = GUARD.make_server("127.0.0.1", 0, "127.0.0.1", self.backend.server_address[1], 32)
+        threading.Thread(target=self.guard.serve_forever, daemon=True).start()
+        self.port = self.guard.server_address[1]
+        self.addCleanup(self.guard.server_close)
+        self.addCleanup(self.guard.shutdown)
+        self.addCleanup(self.backend.server_close)
+        self.addCleanup(self.backend.shutdown)
+
+    def request(self, method, path, body=None, headers=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = dict(headers or {})
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+            h.setdefault("Content-Type", "application/json")
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, r.getheader("Content-Type") or "", data
+
+    def test_generation_requests_are_clamped_before_the_backend_sees_them(self):
+        for path in ("/v1/chat/completions", "/v1/chat/completions/", "//v1//completions", "/v1/responses",
+                     "/v1/messages", "/completion", "/infill"):
+            status, _, data = self.request("POST", path, {"model": "m", "max_tokens": 64, "n_predict": 999,
+                                                          "max_completion_tokens": -1, "max_output_tokens": "x"})
+            self.assertEqual(status, 200, path)
+            got = json.loads(data)["got"]
+            self.assertEqual((got["max_tokens"], got["n_predict"], got["max_completion_tokens"],
+                              got["max_output_tokens"]), (32, 32, 32, 32), path)
+        # the backend receives the single normalised route (no trailing or doubled slashes)
+        self.assertEqual([s[1] for s in self.seen],
+                         ["/v1/chat/completions", "/v1/chat/completions", "/v1/completions", "/v1/responses",
+                          "/v1/messages", "/completion", "/infill"])
+
+    def test_chunked_generation_body_is_read_and_clamped(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        body = json.dumps({"prompt": "hi", "max_tokens": 500}).encode()
+        c.request("POST", "/v1/chat/completions", body=iter([body[:5], body[5:]]), headers={"Content-Type": "application/json"},
+                  encode_chunked=True)
+        r = c.getresponse()
+        got = json.loads(r.read())["got"]
+        c.close()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(got["max_tokens"], 32)
+
+    def test_unknown_write_routes_and_malformed_generation_bodies_are_refused(self):
+        status, _, data = self.request("POST", "/admin/save", {"x": 1})
+        self.assertEqual(status, 403)
+        self.assertIn(b"not allowed", data)
+        status, _, _ = self.request("DELETE", "/v1/models/foo")
+        self.assertEqual(status, 403)
+        status, _, _ = self.request("POST", "/v1/chat/completions", b"{not json", {"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+        status, _, _ = self.request("POST", "/v1/completions", b"[1,2]", {"Content-Type": "application/json"})
+        self.assertEqual(status, 400)
+        status, _, _ = self.request("POST", "/v1/chat/completions", b"", {"Content-Type": "application/json"})
+        self.assertEqual(status, 400)                      # empty body is not JSON
+        # none of the refused requests reached the backend
+        self.assertEqual([s for s in self.seen if s[0] in ("POST", "DELETE")], [])
+
+    def test_passthrough_write_and_read_routes(self):
+        status, _, data = self.request("POST", "/v1/embeddings", {"input": "hello", "max_tokens": 999})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["got"], {"input": "hello", "max_tokens": 999})   # untouched
+        status, _, data = self.request("GET", "/health")
+        self.assertEqual((status, data), (200, b'{"status":"ok"}'))
+        self.assertEqual(self.seen[-1][:2], ("GET", "/health"))
+
+    def test_streaming_responses_are_relayed_as_they_arrive(self):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.request("GET", "/stream")
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.getheader("Content-Type"), "text/event-stream")
+        # the backend holds piece 2 until release: piece 1 must reach the client before that,
+        # which only happens if the guard relays the stream instead of buffering the response
+        t0 = time.time()
+        first = r.read1(65536)
+        self.assertEqual(first, b'data: {"a": 1}\n\n')
+        self.assertLess(time.time() - t0, 3.0)
+        self.backend.release.set()
+        seen = [first]
+        while True:
+            chunk = r.read1(65536)
+            if not chunk:
+                break
+            seen.append(chunk)
+        c.close()
+        whole = b"".join(seen)
+        self.assertEqual(whole, b'data: {"a": 1}\n\ndata: {"a": 2}\n\ndata: [DONE]\n\n')
+        self.assertGreaterEqual(len(seen), 2)              # arrived in pieces, not buffered into one
+        self.assertIn(b"data: [DONE]", whole)
+
+    def raw(self, payload, timeout=5):
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
+        s.sendall(payload)
+        s.shutdown(socket.SHUT_WR)
+        data = b""
+        try:
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pass
+        s.close()
+        return data
+
+    def test_malformed_chunked_and_length_bodies_are_refused(self):
+        head = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n")
+        cases = {
+            "negative chunk size": head + b"-1\r\nx\r\n0\r\n\r\n",
+            "non-hex chunk size": head + b"zz\r\nx\r\n0\r\n\r\n",
+            "oversized chunk (rejected before reading)": head + b"7fffffff\r\n",
+            "bad chunk terminator": head + b"2\r\n{}\n\n0\r\n\r\n",
+            "truncated chunk": head + b"2\r\n{",
+        }
+        for name, payload in cases.items():
+            with self.subTest(name):
+                line = self.raw(payload).split(b"\r\n", 1)[0]
+                self.assertIn(b" 400 ", line, name)
+        for cl in (b"-5", b"abc", b"999999999999"):
+            payload = (b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                       b"Content-Length: " + cl + b"\r\n\r\n{}")
+            self.assertIn(b" 400 ", self.raw(payload).split(b"\r\n", 1)[0], cl)
+        # none of the malformed bodies ever reached the backend
+        self.assertEqual([s for s in self.seen if s[0] == "POST"], [])
 
 
 if __name__ == "__main__":

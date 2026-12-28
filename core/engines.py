@@ -322,7 +322,10 @@ def docker_argv(spec, *, store, cache, user, groups, platform=None):
         args = dict(spec.args)
         model = f"/hf/hub/{spec.model}/{args.pop('model-file')}"
         mmproj = args.pop("mmproj-file", None)
-        argv += ["llama-server", "-m", model] + (["--mmproj", f"/hf/hub/{spec.model}/{mmproj}"] if mmproj else [])
+        # the AMD gfx1151 image runs llama-server behind llama-server-guard, which hard-clamps
+        # the generation length of every request to the permit's --n-predict value
+        entry = "llama-server-guard" if spec.image.startswith("raytone/llamacpp-amd-gfx1151@") else "llama-server"
+        argv += [entry, "-m", model] + (["--mmproj", f"/hf/hub/{spec.model}/{mmproj}"] if mmproj else [])
         argv += ["--alias", spec.served_name, "--host", "0.0.0.0", "--port", str(CONTAINER_PORT), "--metrics"]
         argv += _engine_args(args)
         return argv

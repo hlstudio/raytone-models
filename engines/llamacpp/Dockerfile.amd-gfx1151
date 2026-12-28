@@ -47,6 +47,13 @@ RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
 FROM ${ROCM_BASE}
 ARG LLAMA_CPP_COMMIT
 COPY --from=build /src/build/bin/llama-server /usr/local/bin/llama-server
+# the AMD engine is started through llama-server-guard (core/engines.py): a stdlib python3
+# loopback proxy that hard-clamps the generation length of every request to the permit's
+# --n-predict value (llama-server itself only treats it as a default).  The ROCm base carries
+# python3; its presence and the guard's imports are checked here.
+COPY server_guard.py /usr/local/bin/llama-server-guard
+RUN chmod 0755 /usr/local/bin/llama-server-guard \
+ && python3 -I -c "import http.server, http.client, json, signal, socketserver"
 # every shared library it needs is in this image (libgomp and the HIP runtime come with the ROCm
 # base; /dev/kfd and the render node come from the host): ldd itself must succeed, and its output
 # must not list a missing library
