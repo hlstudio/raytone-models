@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -43,7 +44,48 @@ def root_lstat(is_dir=False, mode=0o644, uid=0, link=False):
     return lambda p: os.stat_result((kind | mode, 0, 0, 0, uid, 0, 0, 0, 0, 0))
 
 
+def root_fstat(mode=0o644, uid=0, kind=stat.S_IFREG):
+    return lambda fd: os.stat_result((kind | mode, 0, 0, 0, uid, 0, 0, 0, 0, 0))
+
+
+NVIDIA_VLLM_ARGV = [
+    'docker', 'run', '--rm', '--name', 'raytone-qwen38-27b', '--user=961:961', '--group-add=983', '--group-add=987',
+    '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--device=nvidia.com/gpu=all', '--shm-size=16g',
+    '--publish=127.0.0.1:18001:8000', '--volume=/srv/hf:/hf:ro',
+    '--volume=/var/cache/raytone-models/qwen38-27b:/cache', '--env=HF_HOME=/hf',
+    '--env=HF_MODULES_CACHE=/cache/huggingface/modules', '--env=HF_HUB_OFFLINE=1', '--env=HOME=/cache',
+    '--env=USER=raytone-engine', '--env=LOGNAME=raytone-engine', '--env=XDG_CACHE_HOME=/cache',
+    '--env=VLLM_CACHE_ROOT=/cache/vllm', '--env=TRITON_CACHE_DIR=/cache/triton',
+    '--env=TORCHINDUCTOR_CACHE_DIR=/cache/inductor', '--label=org.raytone.models.id=qwen38-27b',
+    f'vllm/vllm-openai@{DIGEST}', '/hf/hub/' + SNAPSHOT, '--served-model-name', 'qwen3.8-27b', '--host', '0.0.0.0',
+    '--port', '8000', '--enable-auto-tool-choice', '--enable-prefix-caching', '--gpu-memory-utilization', '0.6',
+    '--max-model-len', '131072', '--reasoning-parser', 'qwen3', '--tool-call-parser', 'qwen3_coder']
+AMD_LLAMA_ARGV = [
+    'docker', 'run', '--rm', '--name', 'raytone-qwen38-27b', '--user=961:961', '--group-add=987', '--pull=never',
+    '--cap-drop=ALL', '--security-opt=no-new-privileges', '--device=/dev/kfd', '--device=/dev/dri/renderD128',
+    '--shm-size=16g', '--publish=127.0.0.1:18001:8000', '--volume=/srv/hf:/hf:ro',
+    '--volume=/var/cache/raytone-models/q:/cache', '--env=HF_HOME=/hf',
+    '--env=HF_MODULES_CACHE=/cache/huggingface/modules', '--env=HF_HUB_OFFLINE=1', '--env=HOME=/cache',
+    '--env=USER=raytone-engine', '--env=LOGNAME=raytone-engine', '--env=XDG_CACHE_HOME=/cache',
+    '--env=VLLM_CACHE_ROOT=/cache/vllm', '--env=TRITON_CACHE_DIR=/cache/triton',
+    '--env=TORCHINDUCTOR_CACHE_DIR=/cache/inductor', '--label=org.raytone.models.id=qwen38-27b',
+    DIGEST, 'llama-server', '-m', '/hf/hub/' + GGUF + '/Qwen3-0.6B-Q4_K_M.gguf', '--alias', 'qwen3-0.6b',
+    '--host', '0.0.0.0', '--port', '8000', '--metrics', '--ctx-size', '32768', '--flash-attn', 'on', '--jinja',
+    '--n-gpu-layers', '999']
+
+
 class AmdArgvTests(unittest.TestCase):
+    def test_full_argv_snapshots(self):
+        # Omitting the platform and passing an NVIDIA platform both produce the historical argv,
+        # byte for byte; the AMD platform changes only the device line.
+        nv = platform_mod.Platform(platform_mod.PROFILE_NVIDIA, "aarch64", vendor="nvidia")
+        s = spec.load(good())
+        for plat in (None, nv):
+            self.assertEqual(engines.docker_argv(s, store="/srv/hf", cache="/var/cache/raytone-models/qwen38-27b",
+                                                 user=(961, 961), groups=(983, 987), platform=plat), NVIDIA_VLLM_ARGV)
+        self.assertEqual(engines.docker_argv(spec.load(llamacpp(image=AMD_IMG)), store="/srv/hf",
+                                             cache="/var/cache/raytone-models/q", user=(961, 961), groups=(987,),
+                                             platform=amd_platform()), AMD_LLAMA_ARGV)
     def argv(self, s, plat=amd_platform(), groups=()):
         return engines.docker_argv(spec.load(s), store="/srv/hf", cache="/var/cache/raytone-models/x",
                                    user=(961, 961), groups=groups, platform=plat)
@@ -89,14 +131,25 @@ class AmdPlatformExtraTests(unittest.TestCase):
             def __init__(self, rc, out="", err=""):
                 self.returncode, self.stdout, self.stderr = rc, out, err
         calls = []
+        out = "sha256:" + "a" * 64 + "\nlinux\namd64\n" + json.dumps(["PATH=/usr/bin", "NVIDIA_VISIBLE_DEVICES=all"])
         info = platform_mod.inspect_image("sha256:" + "a" * 64,
-                                          runner=lambda argv, **kw: calls.append(argv) or R(0, "sha256:" + "a" * 64 + " linux amd64\n"))
-        self.assertEqual(info, platform_mod.ImageInfo("sha256:" + "a" * 64, "linux", "amd64"))
+                                          runner=lambda argv, **kw: calls.append(argv) or R(0, out))
+        self.assertEqual(info.image_id, "sha256:" + "a" * 64)
+        self.assertEqual((info.os, info.architecture), ("linux", "amd64"))
+        self.assertEqual(info.env, ("PATH=/usr/bin", "NVIDIA_VISIBLE_DEVICES=all"))
+        self.assertEqual(platform_mod.forbidden_image_env(info.env), ["NVIDIA_VISIBLE_DEVICES"])
+        self.assertEqual(platform_mod.forbidden_image_env(("HSA_OVERRIDE_GFX_VERSION=11.0.0", "HIP_VISIBLE_DEVICES=0")),
+                         ["HIP_VISIBLE_DEVICES", "HSA_OVERRIDE_GFX_VERSION"])
+        self.assertEqual(platform_mod.forbidden_image_env(("PATH=/usr/bin", "HSA_ENABLE_SDMA=0")), [])
         self.assertIn("image", calls[0]); self.assertIn("inspect", calls[0])
+        null_env = platform_mod.inspect_image("x", runner=lambda a, **k: R(0, "sha256:" + "a" * 64 + "\nlinux\namd64\nnull\n"))
+        self.assertEqual(null_env.env, ())
         with self.assertRaisesRegex(platform_mod.PlatformError, "No such image"):
             platform_mod.inspect_image("x", runner=lambda a, **k: R(1, "", "Error: No such image: x"))
         with self.assertRaises(platform_mod.PlatformError):
             platform_mod.inspect_image("x", runner=lambda a, **k: R(0, "garbage"))
+        with self.assertRaisesRegex(platform_mod.PlatformError, "env output"):
+            platform_mod.inspect_image("x", runner=lambda a, **k: R(0, "sha256:" + "a" * 64 + "\nlinux\namd64\n{bad\n"))
         def boom(a, **k):
             raise FileNotFoundError("docker")
         with self.assertRaisesRegex(platform_mod.PlatformError, "cannot inspect"):
@@ -133,23 +186,46 @@ class AmdHelperTests(unittest.TestCase):
         self.render = t / "renderD128"; self.render.write_text(""); os.chmod(self.render, 0o666)
         self.plat = amd_platform(self.render)
         self.images = {"raytone/llamacpp-amd-gfx1151": AMD_IMG, "raytone/scene-cpu-amd64": CPU_IMG}
+        self.entries = {
+            "raytone/llamacpp-amd-gfx1151": {"image": AMD_IMG, "platform": "amd-gfx1151", "cpu_arch": "x86_64"},
+            "raytone/scene-cpu-amd64": {"image": CPU_IMG, "platform": "amd-gfx1151", "cpu_arch": "amd64"},
+        }
         self.calls = []
         self.chowned = []
         self.user_platforms = []
         self.handoff = t / "gpu-handoff.json"
         self.proc = t / "proc"; self.proc.mkdir()
         self.lock = t / "gpu.lock"
+        self.run_lock = t / "gpu-run.lock"
         self.inspect_result = platform_mod.ImageInfo(DIGEST, "linux", "amd64")
         self.inspect_calls = []
+        # kfd and render are character devices with the given owner/mode (root-owned 0666 here)
+        self.modes = {str(self.kfd): [stat.S_IFCHR | 0o666, 0, 0],
+                      str(self.render): [stat.S_IFCHR | 0o666, 0, 0]}
+        real_stat = os.stat
+
+        def fake_stat(path, *a, **kw):
+            entry = self.modes.get(str(path))
+            if entry is not None:
+                mode, uid, gid = entry
+                return os.stat_result((mode, 0, 0, 0, uid, gid, 0, 0, 0, 0))
+            return real_stat(path, *a, **kw)
+        patcher = patch.object(platform_mod.os, "stat", side_effect=fake_stat)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.paths = dict(store=self.store, run_dir=self.run, cache=self.cache, systemctl=self.calls.append,
                           engine_user=self.engine_user, local_images=lambda: self.images,
+                          local_entries=lambda: self.entries,
                           chown=lambda p, uid, gid: self.chowned.append((pathlib.Path(p).name, uid, gid)),
                           platform_probe=lambda: self.plat, policy_loader=self.policy,
                           inspect=self.inspect, handoff_path=self.handoff, lock_path=self.lock,
-                          handoff_lstat=root_lstat(), hostname="raytone-gmktec-evox3", now=1000,
-                          proc_root=self.proc, kfd_node=self.kfd)
+                          run_lock_path=self.run_lock, handoff_fstat=root_fstat(),
+                          hostname="raytone-gmktec-evox3", now=1000,
+                          proc_root=self.proc, kfd_node=self.kfd, run_wait=0)
 
     def tearDown(self):
+        while helper._RUN_LOCK_FDS:
+            helper._RUN_LOCK_FDS.pop().close()
         self.tmp.cleanup()
 
     def engine_user(self, platform=None):
@@ -166,15 +242,18 @@ class AmdHelperTests(unittest.TestCase):
         return self.inspect_result
 
     def write_handoff(self, **over):
-        data = {"host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0", "confirmed_by": "levin", "expires": 2000}
+        data = {"host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0", "confirmed_by": "levin",
+                "expires": 2000, "gw_drain": True, "strata_stopped": True}
         data.update(over)
         self.handoff.write_text(json.dumps(data))
 
-    def fake_proc(self, pid, comm, argv):
+    def fake_proc(self, pid, comm, argv, fds=()):
         d = self.proc / str(pid)
-        d.mkdir(parents=True, exist_ok=True)
+        (d / "fd").mkdir(parents=True, exist_ok=True)
         (d / "comm").write_text(comm + "\n")
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        for i, target in enumerate(fds):
+            (d / "fd" / str(3 + i)).symlink_to(target)
 
     def start(self, data, **over):
         return helper.start(json.dumps(data), **{**self.paths, **over})
@@ -197,10 +276,21 @@ class AmdHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(helper.HelperError, "not linux/amd64"):
             self.start(amd_cpu_spec())
 
-    def test_image_must_be_recorded_exact_id_and_linux_amd64(self):
+    def test_image_must_be_recorded_exact_id_linux_amd64_and_clean_env(self):
         with self.assertRaisesRegex(helper.HelperError, "built on this machine"):
             self.start(llamacpp(image=f"raytone/llamacpp-amd-gfx1151@sha256:" + "e" * 64))
-        self.inspect_result = platform_mod.ImageInfo(AMD_IMG.split("@")[1], "linux", "arm64")
+        # the record must name this platform and an amd64 build
+        self.entries["raytone/scene-cpu-amd64"] = {"image": CPU_IMG, "platform": "spark-n1x", "cpu_arch": "arm64"}
+        with self.assertRaisesRegex(helper.HelperError, "build record is for"):
+            self.start(amd_cpu_spec())
+        self.entries["raytone/scene-cpu-amd64"] = {"image": CPU_IMG, "platform": "amd-gfx1151", "cpu_arch": "arm64"}
+        with self.assertRaisesRegex(helper.HelperError, "not amd64"):
+            self.start(amd_cpu_spec())
+        self.entries["raytone/scene-cpu-amd64"] = {"image": CPU_IMG}
+        with self.assertRaisesRegex(helper.HelperError, "build record is for"):
+            self.start(amd_cpu_spec())
+        self.entries["raytone/scene-cpu-amd64"] = {"image": CPU_IMG, "platform": "amd-gfx1151", "cpu_arch": "amd64"}
+        self.inspect_result = platform_mod.ImageInfo(DIGEST, "linux", "arm64")
         with self.assertRaisesRegex(helper.HelperError, "not linux/amd64"):
             self.start(amd_cpu_spec())
         self.inspect_result = platform_mod.ImageInfo("sha256:" + "f" * 64, "linux", "amd64")
@@ -209,6 +299,13 @@ class AmdHelperTests(unittest.TestCase):
         self.inspect_result = platform_mod.PlatformError("cannot inspect image x: permission denied")
         with self.assertRaisesRegex(helper.HelperError, "permission denied"):
             self.start(amd_cpu_spec())
+        self.inspect_result = platform_mod.ImageInfo(DIGEST, "linux", "amd64", env=("PATH=/usr/bin", "HIP_VISIBLE_DEVICES=0"))
+        with self.assertRaisesRegex(helper.HelperError, "forbidden environment: HIP_VISIBLE_DEVICES"):
+            self.start(amd_cpu_spec())
+        # both gates share the validation: ExecStart refuses the same image too
+        self.start(amd_cpu_spec(), inspect=lambda ref: platform_mod.ImageInfo(DIGEST, "linux", "amd64"))
+        with self.assertRaisesRegex(helper.HelperError, "forbidden environment"):
+            helper.run_argv("kokoro-82m", **self.paths)
 
     def test_gpu_start_requires_a_valid_handoff_window(self):
         with self.assertRaisesRegex(helper.HelperError, "handoff"):
@@ -222,6 +319,13 @@ class AmdHelperTests(unittest.TestCase):
         self.write_handoff(pci_bdf="0000:67:00.0")
         with self.assertRaisesRegex(helper.HelperError, "0000:67:00.0"):
             self.start(amd_gpu_spec())
+        # the record must name the GW drain and the Strata stop window
+        self.write_handoff(gw_drain=False)
+        with self.assertRaisesRegex(helper.HelperError, "gpuworks agent was drained"):
+            self.start(amd_gpu_spec())
+        self.write_handoff(gw_drain=True, strata_stopped=False)
+        with self.assertRaisesRegex(helper.HelperError, "Strata was stopped"):
+            self.start(amd_gpu_spec())
         self.assertEqual(self.calls, [])
 
     def test_external_gpu_work_refuses_even_with_a_valid_handoff(self):
@@ -232,11 +336,25 @@ class AmdHelperTests(unittest.TestCase):
         self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata", "--serve", "--pack", "/x"])
         with self.assertRaisesRegex(helper.HelperError, "strata pid 23352"):
             self.start(amd_gpu_spec())
-        (self.proc / "23352").rename(self.proc / "99999")
+        shutil.rmtree(self.proc / "23352")
         self.fake_proc(400, "gpuworks-agent", ["/usr/local/bin/gpuworks-agent", "run"])
         with self.assertRaisesRegex(helper.HelperError, "gpuworks-agent pid 400"):
             self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "400")
+        # a process holding the selected device node is refused too
+        self.fake_proc(500, "docker-proxy", ["docker-proxy", "-container-ip", "172.17.0.2"], fds=[str(self.kfd)])
+        with self.assertRaisesRegex(helper.HelperError, r"device is held by: docker-proxy pid 500"):
+            self.start(amd_gpu_spec())
         self.assertEqual(self.calls, [])
+
+    def test_unreadable_proc_or_fd_table_refuses(self):
+        self.write_handoff()
+        with self.assertRaisesRegex(helper.HelperError, "cannot inspect"):
+            self.start(amd_gpu_spec(), proc_root=str(self.proc / "missing"))
+        self.fake_proc(600, "raytone-engine", ["docker", "run"])      # fd dir created, then removed
+        (self.proc / "600" / "fd").rmdir()
+        with self.assertRaisesRegex(helper.HelperError, "cannot read"):
+            self.start(amd_gpu_spec())
 
     def test_run_argv_double_gate_and_amd_device_injection(self):
         self.write_handoff()
@@ -258,6 +376,33 @@ class AmdHelperTests(unittest.TestCase):
         self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata", "--serve"])
         with self.assertRaisesRegex(helper.HelperError, "external GPU work"):
             helper.run_argv("qwen38-27b", **self.paths)
+        # while the first ExecStart holds the run lock, a second one and a new start are refused
+        shutil.rmtree(self.proc / "23352")
+        self.assertIsInstance(helper._RUN_LOCK_FDS[-1], object)
+        with self.assertRaisesRegex(helper.HelperError, "already running"):
+            helper.run_argv("qwen38-27b", **self.paths)
+        with self.assertRaisesRegex(helper.HelperError, "already running"):
+            self.start(amd_gpu_spec())
+
+    def test_start_waits_for_execstart_then_releases_the_gate(self):
+        self.write_handoff()
+
+        def systemctl(args):
+            self.calls.append(args)
+            if args[0] == "start":
+                helper._RUN_LOCK_FDS.append(helper._acquire_run_lock(self.run_lock))
+        self.start(amd_gpu_spec(), systemctl=systemctl, run_wait=1.0, sleep=lambda s: None)
+        self.assertEqual(self.calls, [["start", "raytone-engine@qwen38-27b.service"]])
+        # the run lock is now held: a new start sees an engine already running
+        with self.assertRaisesRegex(helper.HelperError, "already running"):
+            self.start(amd_gpu_spec())
+
+    def test_start_fails_if_execstart_never_takes_the_run_lock(self):
+        self.write_handoff()
+        with self.assertRaisesRegex(helper.HelperError, "did not reach its ExecStart"):
+            self.start(amd_gpu_spec(), run_wait=0.05, sleep=lambda s: None)
+        self.assertEqual(self.calls[-1], ["stop", "raytone-engine@qwen38-27b.service"])
+        self.assertFalse((self.run / "instances" / "qwen38-27b.json").exists())
 
     def test_cpu_engine_run_argv_has_no_device_and_needs_no_handoff(self):
         self.start(amd_cpu_spec())
@@ -274,14 +419,20 @@ class AmdHelperTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_handoff_file_must_be_root_owned_and_not_group_writable(self):
-        self.handoff.write_text(json.dumps({"host": "h", "pci_bdf": "0000:66:00.0", "confirmed_by": "l", "expires": 5}))
-        self.assertIsNotNone(helper.load_handoff(self.handoff, lstat=root_lstat()))
-        self.assertIsNotNone(helper.load_handoff(self.handoff, lstat=root_lstat(mode=0o600)))
-        for lstat in (root_lstat(uid=1000), root_lstat(mode=0o664), root_lstat(mode=0o646), root_lstat(link=True)):
-            self.assertIsNone(helper.load_handoff(self.handoff, lstat=lstat))
-        self.assertIsNone(helper.load_handoff(self.handoff.parent / "missing", lstat=root_lstat()))
+        self.handoff.write_text(json.dumps({"host": "h", "pci_bdf": "0000:66:00.0", "confirmed_by": "l",
+                                            "expires": 5, "gw_drain": True, "strata_stopped": True}))
+        self.assertIsNotNone(helper.load_handoff(self.handoff, fstat=root_fstat()))
+        self.assertIsNotNone(helper.load_handoff(self.handoff, fstat=root_fstat(mode=0o600)))
+        for fstat in (root_fstat(uid=1000), root_fstat(mode=0o664), root_fstat(mode=0o646),
+                      root_fstat(kind=stat.S_IFDIR | 0o755)):
+            self.assertIsNone(helper.load_handoff(self.handoff, fstat=fstat))
+        self.assertIsNone(helper.load_handoff(self.handoff.parent / "missing", fstat=root_fstat()))
         self.handoff.write_text(json.dumps({"host": "h", "expires": 5}))
-        self.assertIsNone(helper.load_handoff(self.handoff, lstat=root_lstat()))
+        self.assertIsNone(helper.load_handoff(self.handoff, fstat=root_fstat()))
+        if os.name == "posix":
+            link = self.handoff.parent / "link.json"
+            link.symlink_to(self.handoff)
+            self.assertIsNone(helper.load_handoff(link, fstat=root_fstat()))
 
     def test_external_gpu_users_scans_argv_and_comm(self):
         self.fake_proc(10, "python3", ["/home/u/.local/share/strata/terminal/1/python3", "-m", "serve.server"])
@@ -289,8 +440,31 @@ class AmdHelperTests(unittest.TestCase):
         self.fake_proc(12, "python3", ["python3", "-m", "unittest"])
         self.fake_proc(13, "gpuworks-agent", ["gpuworks-agent"])
         self.fake_proc(14, "llama-server", ["llama-server", "-m", "/hf/hub/models--x--y/strata-model.gguf"])
+        self.fake_proc(15, "python3", ["python3", "/home/u/strata/server.py", "--port", "8080"])
+        self.fake_proc(16, "stratagem", ["stratagem-ng", "--serve"])
+        self.fake_proc(17, "python3", ["python3", "-c", "import strata"])
+        self.fake_proc(18, "gpuworks-agentx", ["gpuworks-agentx"])
         kinds = {u["pid"]: u["kind"] for u in helper.external_gpu_users(self.proc)}
-        self.assertEqual(kinds, {10: "strata", 11: "strata", 13: "gpuworks-agent"})
+        self.assertEqual(kinds, {10: "strata", 11: "strata", 13: "gpuworks-agent", 15: "strata"})
+        with self.assertRaises(helper.HelperError):
+            helper.external_gpu_users(self.proc / "missing")
+
+    def test_device_holders_match_only_the_selected_nodes(self):
+        self.fake_proc(20, "strata-host", ["strata-host"], fds=[str(self.kfd), "/dev/null"])
+        self.fake_proc(21, "python3", ["python3", "x.py"], fds=["/dev/dri/renderD129"])
+        got = helper.device_holders([str(self.kfd), str(self.render)], self.proc)
+        self.assertEqual([(h["pid"], h["device"]) for h in got], [(20, str(self.kfd))])
+
+    def test_engine_user_uses_real_supplementary_groups_on_amd(self):
+        pw = types.SimpleNamespace(pw_uid=961, pw_gid=961)
+        with patch.object(helper.pwd, "getpwnam", return_value=pw), \
+                patch.object(helper.os, "getgrouplist", return_value=[961, 987, 983]):
+            self.assertEqual(helper._engine_user(self.plat), ((961, 961), (987, 983)))
+        groups = {n: types.SimpleNamespace(gr_gid=g) for n, g in (("video", 983), ("render", 987))}
+        with patch.object(helper.pwd, "getpwnam", return_value=pw), \
+                patch.object(helper.grp, "getgrnam", side_effect=groups.__getitem__):
+            self.assertEqual(helper._engine_user(platform_mod.Platform("nvidia", "aarch64", vendor="nvidia")),
+                             ((961, 961), (983, 987)))
 
 
 class AmdLiveTests(unittest.TestCase):
@@ -338,6 +512,10 @@ class AmdLiveTests(unittest.TestCase):
             nv.assert_not_called()
         with patch.object(live, "_amd_gpu", return_value={"capacity_source": None}):
             self.assertIsNone(live.gpu(platform=self.plat))
+        # certified capacity is a valid reading even when busy/temperature/power are missing
+        with patch.object(live, "_amd_gpu", return_value={"capacity_source": "gtt_pool",
+                                                           "capacity_total_bytes": 125019508736}):
+            self.assertEqual(live.gpu(platform=self.plat)["capacity_source"], "gtt_pool")
 
     def test_amd_video_sizes_never_auto_opens_768p(self):
         missing = pathlib.Path(self.tmp.name) / "no-nvfancontrol.conf"
@@ -392,11 +570,25 @@ class AmdCatalogTests(unittest.TestCase):
         self.assertEqual(cat.base_id("amd-gfx1151-pi-h3"), "pi-h3")
         self.assertEqual(delivery.catalog().ids, delivery.IDS)
         self.assertEqual(len(delivery.IDS), 12)
+        # the Spark delivery IDs are frozen literals, not derived from the scene presets
+        self.assertEqual(set().union(*delivery.SCENES.values()), delivery.IDS)
+        # stage expectations are explicit, disjoint, and cover all 13
+        stages = delivery.STAGES
+        flat = [x for ids in stages.values() for x in ids]
+        self.assertEqual(len(flat), len(set(flat)))
+        self.assertEqual(set(flat), delivery.AMD_TARGETS)
+        self.assertEqual({k: len(v) for k, v in stages.items()}, {"s0": 4, "s2": 5, "s3": 1, "s4": 3})
 
     def test_dirs_do_not_fall_back_to_spark(self):
         with patch.object(delivery, "AMD_DIRECTORY", self.amd):
             self.assertEqual(recipes.default_dirs(platform=amd_platform(), policy=self.policy_off), [])
             self.assertEqual(recipes.default_dirs(platform=amd_platform(), policy=self.policy_on), [self.amd])
+            # an uncertified AMD host is still AMD: no Spark fallback, same policy switch
+            uncertified = platform_mod.Platform(platform_mod.PROFILE_UNSUPPORTED, "x86_64", vendor="amd",
+                                                reason="KFD node does not uniquely match")
+            self.assertTrue(uncertified.is_amd_host)
+            self.assertEqual(recipes.default_dirs(platform=uncertified, policy=self.policy_off), [])
+            self.assertEqual(recipes.default_dirs(platform=uncertified, policy=self.policy_on), [self.amd])
         # a non-AMD host is unchanged
         self.assertTrue(recipes.default_dirs(self.t / "user", platform=platform_mod.Platform("cpu", "aarch64")))
 
@@ -492,10 +684,25 @@ class AmdCliTests(unittest.TestCase):
                    "scene-cpu-amd64": {"image": CPU_IMG}}
         self.assertEqual(cli.select_image("llamacpp", platform=self.plat, entries=entries), AMD_IMG)
         self.assertEqual(cli.select_image("scene-cpu", platform=self.plat, entries=entries), CPU_IMG)
+        for engine in ("kokoro", "sensevoice", "ppocr", "bge-reranker"):
+            self.assertEqual(cli.select_image(engine, platform=self.plat, entries=entries), CPU_IMG, engine)
         self.assertIsNone(cli.select_image("vllm", platform=self.plat, entries=entries))
         self.assertIsNone(cli.select_image("scene-cpu", platform=platform_mod.Platform("cpu", "aarch64"), entries=entries))
         self.assertEqual(cli.select_image("llamacpp", platform=platform_mod.Platform("cpu", "aarch64"), entries=entries),
                          entries["llamacpp"]["image"])
+        # an uncertified AMD host still never falls back to the Spark/NVIDIA record
+        uncertified = platform_mod.Platform(platform_mod.PROFILE_UNSUPPORTED, "x86_64", vendor="amd", reason="no kfd")
+        self.assertEqual(cli.select_image("kokoro", platform=uncertified, entries=entries), CPU_IMG)
+        self.assertIsNone(cli.select_image("vllm", platform=uncertified, entries=entries))
+
+    def test_uncertified_amd_host_still_refuses_scenes_and_never_shows_spark(self):
+        uncertified = platform_mod.Platform(platform_mod.PROFILE_UNSUPPORTED, "x86_64", vendor="amd", reason="no kfd")
+        env = self.make_env(platform=uncertified, recipe_dirs=[pathlib.Path(self.tmp.name) / "none"])
+        rc, _, err = self.run_cli("scene", "start", "all", env=env)
+        self.assertEqual(rc, 1)
+        self.assertIn("not available on the AMD", err)
+        rc, out, _ = self.run_cli("recipes", "--json", env=env)
+        self.assertEqual((rc, json.loads(out)["scenes"]), (0, []))
 
     def test_start_on_amd_refuses_without_amd_record_and_uses_it_when_recorded(self):
         rc, _, err = self.run_cli("start", "unsloth/Qwen3-0.6B-GGUF", "--engine", "llamacpp", "--name", "q",

@@ -28,6 +28,12 @@ try:
 except (OSError, ValueError):
     data = {}
 data[name] = {"image": f"raytone/{name}@{image_id}", "tag": "local", "built": time.strftime("%Y-%m-%d")}
+# AMD gfx1151 delivery records: the helper refuses an AMD engine whose record does not name
+# its platform and CPU architecture (engine names are the separate AMD repository names).
+if name == "scene-cpu-amd64":
+    data[name].update(platform="amd-gfx1151", cpu_arch="amd64")
+elif name.endswith("-amd-gfx1151"):
+    data[name].update(platform="amd-gfx1151", cpu_arch="x86_64")
 print(json.dumps(data, indent=2))
 PY
 $sudo install -Dm0644 "$tmp" "$file"

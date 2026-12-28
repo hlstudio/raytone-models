@@ -39,10 +39,14 @@ CACHE = pathlib.Path("/var/cache/raytone-models")
 ENGINE_USER = "raytone-engine"                 # created by the package (sysusers.d)
 ENGINE_GROUPS = ("video", "render")            # /dev/nvmap and /dev/dri on the Thor
 STORE_ROOT = "/var/lib/raytone-models/"
-# AMD gfx1151: the handoff window and the host lock that serialises check -> register -> start.
-# The lock orders raytone-models' own operations; it cannot constrain an external scheduler.
+# AMD gfx1151: the handoff window and the two-lock host protocol.  gpu.lock serialises the
+# check -> register -> start step; gpu-run.lock is taken by the unit's ExecStart (run_argv) and
+# inherited by the docker run process, so it is held for the engine's whole life.  start() does
+# not release gpu.lock until ExecStart has taken gpu-run.lock.  The locks order raytone-models'
+# own operations only; they cannot constrain an external scheduler.
 HANDOFF_PATH = pathlib.Path("/etc/raytone-models/gpu-handoff.json")
 GPU_LOCK = pathlib.Path("/run/raytone-models/gpu.lock")
+GPU_RUN_LOCK = pathlib.Path("/run/raytone-models/gpu-run.lock")
 
 
 class HelperError(RuntimeError):
@@ -55,36 +59,57 @@ def _systemctl(args):
 
 def _engine_user(platform=None):
     pw = pwd.getpwnam(ENGINE_USER)
-    if platform is not None and platform.is_amd:
-        # gfx1151 device nodes are 0666 on the certified host: no named groups are needed,
-        # and an AMD host without video/render groups must not fail here.
-        return (pw.pw_uid, pw.pw_gid), ()
+    if platform is not None and platform.is_amd_host:
+        # Use the account's real supplementary groups (os.getgrouplist), not fixed group names:
+        # an AMD host that does not run Steam/Thor services may have no video/render groups at
+        # all, and a 0660 render node must still be granted through the group that owns it.
+        try:
+            gids = tuple(g for g in os.getgrouplist(ENGINE_USER, pw.pw_gid) if g != pw.pw_gid)
+        except OSError:
+            gids = ()
+        return (pw.pw_uid, pw.pw_gid), gids
     groups = tuple(g.gr_gid for g in (grp.getgrnam(n) for n in ENGINE_GROUPS))
     return (pw.pw_uid, pw.pw_gid), groups
 
 
-def local_images(path=LOCAL_ENGINES, *, lstat=os.lstat):
-    """image repository -> the image build-engine recorded, from a root-owned file nobody else can write."""
-    try:
-        st = lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
-            return {}
-        data = json.loads(pathlib.Path(path).read_text())
-    except (OSError, ValueError):
+def local_engines(path=LOCAL_ENGINES, *, opener=os.open, fstat=os.fstat):
+    """repo -> the engines.json record build-engine wrote, from a root-owned file nobody else can
+    write (one open file description: the checked inode is the parsed one)."""
+    data = platform_mod.read_root_json(path, opener=opener, fstat=fstat)
+    if not data:
         return {}
-    return {e["image"].split("@", 1)[0]: e["image"] for e in data.values()
-            if isinstance(e, dict) and spec_mod.is_local(e.get("image"))}
+    out = {}
+    for e in data.values():
+        if isinstance(e, dict) and spec_mod.is_local(e.get("image")):
+            out[e["image"].split("@", 1)[0]] = e
+    return out
 
 
-def _check_image(s, local_images, *, platform=None, inspect=None):
+def local_images(path=LOCAL_ENGINES, *, opener=os.open, fstat=os.fstat):
+    """image repository -> the image build-engine recorded."""
+    return {repo: e["image"] for repo, e in local_engines(path, opener=opener, fstat=fstat).items()}
+
+
+def _check_image(s, local_images, *, platform=None, inspect=None, entries=None):
     # a local engine runs by its bare image ID: only the ID built and recorded here may run
     if spec_mod.is_local(s.image) and local_images().get(s.image.split("@", 1)[0]) != s.image:
         raise HelperError(f"{s.image} is not the image built on this machine (raytone-models-build-engine)")
-    if platform is not None and platform.is_amd:
-        # AMD runs only images built and recorded on this machine; their ID is inspected with
-        # docker and must be exactly the recorded one, linux/amd64. No pull, no name trust.
+    if platform is not None and platform.is_amd_host:
+        # AMD runs only images built and recorded on this machine, and the record must say it was
+        # built for this delivery; docker inspect then proves the exact image ID, linux/amd64 and
+        # an environment that inherits no NVIDIA/CUDA/HIP/ROCR visibility or arch spoof variable.
         if not spec_mod.is_local(s.image):
             raise HelperError(f"{s.image}: AMD engines must be images built and recorded on this machine")
+        repo = s.image.split("@", 1)[0]
+        entries = (entries or (lambda: {}))()
+        record = entries.get(repo)
+        if not isinstance(record, dict) or record.get("image") != s.image:
+            raise HelperError(f"{s.image}: no platform build record in {LOCAL_ENGINES}")
+        if record.get("platform") != platform_mod.PROFILE_AMD:
+            raise HelperError(f"{s.image}: build record is for {record.get('platform')!r}, "
+                              f"not {platform_mod.PROFILE_AMD}")
+        if platform_mod.arch_name(record.get("cpu_arch")) != "amd64":
+            raise HelperError(f"{s.image}: build record cpu_arch {record.get('cpu_arch')!r} is not amd64")
         image_id = s.image.split("@", 1)[1]
         inspect = inspect or platform_mod.inspect_image
         try:
@@ -95,6 +120,9 @@ def _check_image(s, local_images, *, platform=None, inspect=None):
             raise HelperError(f"{image_id}: docker reports {info.image_id}")
         if info.os != "linux" or info.architecture != "amd64":
             raise HelperError(f"{image_id} is {info.os}/{info.architecture}, not linux/amd64")
+        bad = platform_mod.forbidden_image_env(info.env)
+        if bad:
+            raise HelperError(f"{image_id} inherits forbidden environment: {', '.join(bad)}")
         return info
     return None
 
@@ -105,23 +133,16 @@ class Handoff:
     pci_bdf: str
     confirmed_by: str
     expires: int
+    gw_drain: bool
+    strata_stopped: bool
 
 
-def load_handoff(path=HANDOFF_PATH, *, lstat=os.lstat):
+def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
     """The GPU handoff window: a root-owned JSON record naming this host, its PCI function, who
-    confirmed the window and until when (epoch seconds). Anything else means no window."""
-    p = pathlib.Path(path)
-    try:
-        st = lstat(p)
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
-        return None
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
+    confirmed the window and until when (epoch seconds), and that the confirmer also drained the
+    gpuworks agent and stopped Strata for that window.  Anything else means no window."""
+    data = platform_mod.read_root_json(path, opener=opener, fstat=fstat)
+    if not data:
         return None
     host, bdf = data.get("host"), data.get("pci_bdf")
     by, expires = data.get("confirmed_by"), data.get("expires")
@@ -129,7 +150,8 @@ def load_handoff(path=HANDOFF_PATH, *, lstat=os.lstat):
             and isinstance(by, str) and by.strip()
             and isinstance(expires, int) and not isinstance(expires, bool)):
         return None
-    return Handoff(host, bdf, by.strip(), expires)
+    return Handoff(host, bdf, by.strip(), expires,
+                   data.get("gw_drain") is True, data.get("strata_stopped") is True)
 
 
 def _proc_identity(pid_dir):
@@ -147,36 +169,68 @@ def _proc_identity(pid_dir):
     return comm, tokens
 
 
-def _gpu_work_kind(comm, tokens):
-    """strata / gpuworks-agent from the process name and its first module tokens only: model
-    paths and data arguments are never inspected, so a file named strata* is not a match."""
-    low_comm = (comm or "").lower()
-    argv0 = tokens[0].lower()
-    base0 = os.path.basename(argv0)
-    if base0.startswith("strata") or "/strata/" in argv0 or low_comm.startswith("strata"):
+_INTERPRETERS = ("python", "pypy", "node", "bash", "sh", "dash", "zsh", "perl", "ruby")
+
+
+def _name_kind(name):
+    """The external GPU manager a binary/comm name belongs to, or None.
+
+    Exact names or a name followed by a separator only: 'strata' and 'strata-*'/'strata_*' match,
+    'stratagem' does not; 'gpuworks-agent' and 'gpuworks-agent-*' match, nothing else does."""
+    low = os.path.basename((name or "").strip().lower())
+    if low == "strata" or low.startswith(("strata-", "strata_", "strata.")):
         return "strata"
-    if base0.startswith("gpuworks-agent") or low_comm.startswith("gpuworks-agent"):
+    if low == "gpuworks-agent" or low.startswith("gpuworks-agent-"):
         return "gpuworks-agent"
-    if "python" in base0:
-        for t in tokens[1:4]:
-            low = t.lower()
-            if low.startswith(("strata_", "strata.", "strata-")):
-                return "strata"
-            if low.startswith("gpuworks"):
-                return "gpuworks-agent"
+    return None
+
+
+def _path_kind(path):
+    """strata checkouts are named by their directory component; gpuworks-agent by its basename."""
+    low = (path or "").lower()
+    parts = [p for p in low.replace("\\", "/").split("/") if p]
+    if "strata" in parts:
+        return "strata"
+    return _name_kind(parts[-1] if parts else "")
+
+
+def _gpu_work_kind(comm, tokens):
+    """strata / gpuworks-agent from the process name and the interpreter's first program
+    argument (script path or `-m module`).  Data arguments (model paths and the like) are never
+    inspected, so a model file named strata* is not a match."""
+    for name in (comm, tokens[0]):
+        kind = _name_kind(name) or _path_kind(tokens[0] if name == tokens[0] else "")
+        if kind:
+            return kind
+    base0 = os.path.basename(tokens[0].lower())
+    if any(base0.startswith(x) for x in _INTERPRETERS):
+        rest = tokens[1:4]
+        i = 0
+        while i < len(rest) and rest[i].startswith("-") and rest[i] != "-m":
+            if rest[i] in ("-c", "-e"):
+                return None            # inline code: no script/module to identify
+            i += 1
+        if i < len(rest):
+            if rest[i] == "-m" and i + 1 < len(rest):
+                module = rest[i + 1].lower().split(".")[0]
+                if module in ("strata", "strata_control", "gpuworks", "gpuworks_agent"):
+                    return "strata" if module.startswith("strata") else "gpuworks-agent"
+            elif not rest[i].startswith("-"):
+                return _path_kind(rest[i])
     return None
 
 
 def external_gpu_users(proc_root="/proc", *, exclude=()):
     """Processes outside raytone-models that may hold or schedule the GPU: the Strata server
     (which has no knowledge of rm) and the gpuworks agent (which may be placing work here).
-    A running agent is a fail-closed signal; its absence is not a handoff."""
+    A running agent is a fail-closed signal; its absence is not a handoff.  An unreadable proc
+    root is an error: the caller must refuse rather than assume the GPU is free."""
     proc_root = pathlib.Path(proc_root)
     skip = {os.getpid(), *exclude}
     try:
         entries = sorted(proc_root.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return []
+    except OSError as e:
+        raise HelperError(f"cannot inspect {proc_root} to verify external GPU work: {e}") from None
     out = []
     for d in entries:
         if not d.name.isdigit() or int(d.name) in skip:
@@ -190,29 +244,80 @@ def external_gpu_users(proc_root="/proc", *, exclude=()):
     return out
 
 
+def device_holders(devices, proc_root="/proc", *, exclude=()):
+    """Processes that have one of the selected device nodes open.  Running as root the helper can
+    read every /proc/<pid>/fd; a process whose fd table cannot be read (and that has not simply
+    exited) makes the scan inconclusive: raise instead of assuming no one holds the device."""
+    targets = {str(d) for d in devices if d}
+    proc_root = pathlib.Path(proc_root)
+    skip = {os.getpid(), *exclude}
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError as e:
+        raise HelperError(f"cannot inspect {proc_root} to verify device holders: {e}") from None
+    out = []
+    for d in entries:
+        if not d.name.isdigit() or int(d.name) in skip:
+            continue
+        fd_dir = d / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except FileNotFoundError:
+            if d.exists():
+                raise HelperError(f"cannot read {fd_dir} to verify device holders") from None
+            continue                       # the process exited during the scan
+        except PermissionError:
+            raise HelperError(f"cannot read {fd_dir} to verify device holders") from None
+        except OSError:
+            if d.exists():
+                raise HelperError(f"cannot read {fd_dir} to verify device holders") from None
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            if target in targets:
+                try:
+                    comm = (d / "comm").read_text(errors="replace").strip()
+                except OSError:
+                    comm = ""
+                out.append({"pid": int(d.name), "kind": "device", "device": target, "comm": comm})
+                break
+    return out
+
+
 def _check_gpu_window(platform, *, handoff_path=HANDOFF_PATH, hostname=None, now=None, proc_root="/proc",
-                      lstat=os.lstat):
-    handoff = load_handoff(handoff_path, lstat=lstat)
+                      handoff_opener=os.open, handoff_fstat=os.fstat, kfd_node="/dev/kfd"):
+    handoff = load_handoff(handoff_path, opener=handoff_opener, fstat=handoff_fstat)
     host = socket.gethostname() if hostname is None else hostname
     now = time.time() if now is None else now
     if handoff is None:
         raise HelperError(f"no valid GPU handoff record at {handoff_path} "
-                          "(root-owned JSON: host, pci_bdf, confirmed_by, expires)")
+                          "(root-owned JSON: host, pci_bdf, confirmed_by, expires, gw_drain, strata_stopped)")
     if handoff.host != host:
         raise HelperError(f"GPU handoff record is for {handoff.host}, not {host}")
     if handoff.pci_bdf != platform.pci_bdf:
         raise HelperError(f"GPU handoff record is for {handoff.pci_bdf}, not {platform.pci_bdf}")
     if handoff.expires <= now:
         raise HelperError("the GPU handoff record has expired")
+    if not handoff.gw_drain:
+        raise HelperError("the GPU handoff record does not confirm the gpuworks agent was drained")
+    if not handoff.strata_stopped:
+        raise HelperError("the GPU handoff record does not confirm Strata was stopped")
     users = external_gpu_users(proc_root)
     if users:
         raise HelperError("external GPU work is running: "
                           + ", ".join(f"{u['kind']} pid {u['pid']}" for u in users))
+    holders = device_holders([kfd_node, platform.render_node], proc_root)
+    if holders:
+        raise HelperError("the GPU device is held by: "
+                          + ", ".join(f"{h['comm'] or '?'} pid {h['pid']} ({h['device']})" for h in holders))
 
 
 @contextlib.contextmanager
 def gpu_lock(path=GPU_LOCK):
-    """One raytone-models GPU gate/start at a time on this host."""
+    """One raytone-models GPU check -> register -> start at a time on this host."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+") as f:
@@ -221,6 +326,34 @@ def gpu_lock(path=GPU_LOCK):
         except BlockingIOError:
             raise HelperError("another raytone-models operation is using the GPU gate") from None
         yield f
+
+
+def _run_lock_held(path):
+    """True when an ExecStart (docker run) holds the run lock; False when it is free."""
+    p = pathlib.Path(path)
+    if not p.exists():
+        return False
+    with open(p, "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return False
+
+
+def _acquire_run_lock(path):
+    """Take gpu-run.lock for the life of this process (kept inheritable across execvp)."""
+    p = pathlib.Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    f = open(p, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close()
+        raise HelperError("a raytone-models GPU engine is already running") from None
+    os.set_inheritable(f.fileno(), True)
+    return f
 
 
 def _registry(run_dir):
@@ -265,18 +398,21 @@ def _amd_gpu_engine(s, plat):
 
 
 def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, engine_user=_engine_user, chown=os.chown,
-          local_images=local_images, platform_probe=platform_mod.detect, policy_loader=platform_mod.load_policy,
-          inspect=None, handoff_path=HANDOFF_PATH, lock_path=GPU_LOCK, handoff_lstat=os.lstat,
-          hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd"):
+          local_images=local_images, local_entries=local_engines, platform_probe=platform_mod.detect,
+          policy_loader=platform_mod.load_policy, inspect=None, handoff_path=HANDOFF_PATH, lock_path=GPU_LOCK,
+          run_lock_path=GPU_RUN_LOCK, handoff_opener=os.open, handoff_fstat=os.fstat,
+          hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd", run_wait=20.0, sleep=time.sleep):
     s = _load(text)
     plat = platform_probe()
     policy = policy_loader()
     _check_model(s, store)
-    info = _check_image(s, local_images, platform=plat, inspect=inspect)
+    info = _check_image(s, local_images, platform=plat, inspect=inspect, entries=local_entries)
     with contextlib.ExitStack() as stack:
         if _amd_gpu_engine(s, plat):
             stack.enter_context(gpu_lock(lock_path))
-        user, groups = engine_user(plat) if (plat is not None and plat.is_amd) else engine_user()
+            if _run_lock_held(run_lock_path):
+                raise HelperError("a raytone-models GPU engine is already running")
+        user, groups = engine_user(plat) if (plat is not None and plat.is_amd_host) else engine_user()
         try:
             platform_mod.authorize(s, platform=plat, policy=policy, image_info=info, user=user, groups=groups,
                                    kfd_node=kfd_node)
@@ -284,7 +420,8 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             raise HelperError(str(e)) from None
         if _amd_gpu_engine(s, plat):
             _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
-                              proc_root=proc_root, lstat=handoff_lstat)
+                              proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
+                              kfd_node=kfd_node)
         registered = _registered(run_dir)
         for other_id, other in registered.items():
             if other_id == s.id:
@@ -315,6 +452,18 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
         except subprocess.CalledProcessError as e:
             entry.unlink(missing_ok=True)
             raise HelperError(f"{unit} did not start ({e.returncode})") from None
+        if _amd_gpu_engine(s, plat) and run_wait > 0:
+            # The unit is Type=simple: systemctl returns before the gate in ExecStart has run.
+            # Keep gpu.lock until ExecStart holds gpu-run.lock, so a second start cannot pass
+            # the gate in the window between registration and the container opening the device.
+            deadline = time.monotonic() + run_wait
+            while not _run_lock_held(run_lock_path):
+                if time.monotonic() >= deadline:
+                    entry.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError, subprocess.CalledProcessError):
+                        systemctl(["stop", unit])
+                    raise HelperError(f"{unit} did not reach its ExecStart within {run_wait:g}s")
+                sleep(0.05)
         return s
 
 
@@ -335,10 +484,14 @@ def unregister(instance_id, *, run_dir=RUN_DIR, **_):
     (_registry(run_dir) / f"{instance_id}.json").unlink(missing_ok=True)
 
 
+_RUN_LOCK_FDS = []          # keeps the ExecStart run lock open until os.execvp (inheritable)
+
+
 def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None, engine_user=_engine_user,
-             local_images=local_images, platform_probe=platform_mod.detect,
+             local_images=local_images, local_entries=local_engines, platform_probe=platform_mod.detect,
              policy_loader=platform_mod.load_policy, inspect=None, handoff_path=HANDOFF_PATH,
-             handoff_lstat=os.lstat, hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd", **_):
+             handoff_opener=os.open, handoff_fstat=os.fstat, hostname=None, now=None, proc_root="/proc",
+             kfd_node="/dev/kfd", run_lock_path=GPU_RUN_LOCK, **_):
     _check_id(instance_id)
     try:
         text = (_registry(run_dir) / f"{instance_id}.json").read_text()
@@ -352,16 +505,21 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
     plat = platform_probe()
     policy = policy_loader()
     _check_model(s, store)
-    info = _check_image(s, local_images, platform=plat, inspect=inspect)
-    user, groups = engine_user(plat) if (plat is not None and plat.is_amd) else engine_user()
+    info = _check_image(s, local_images, platform=plat, inspect=inspect, entries=local_entries)
+    user, groups = engine_user(plat) if (plat is not None and plat.is_amd_host) else engine_user()
     try:
         platform_mod.authorize(s, platform=plat, policy=policy, image_info=info, user=user, groups=groups,
                                kfd_node=kfd_node)
     except platform_mod.PlatformError as e:
         raise HelperError(str(e)) from None
-    if _amd_gpu_engine(s, plat):
+    amd_gpu = _amd_gpu_engine(s, plat)
+    if amd_gpu:
         _check_gpu_window(plat, handoff_path=handoff_path, hostname=hostname, now=now,
-                          proc_root=proc_root, lstat=handoff_lstat)
+                          proc_root=proc_root, handoff_opener=handoff_opener, handoff_fstat=handoff_fstat,
+                          kfd_node=kfd_node)
+        # Held until docker run exits (inherited across execvp); a second GPU engine or a
+        # restart of this unit while it is running is refused by the same lock.
+        _RUN_LOCK_FDS.append(_acquire_run_lock(run_lock_path))
     return engines.docker_argv(s, store=str(store), cache=str(pathlib.Path(cache) / s.id), user=user,
                                groups=groups, platform=plat)
 

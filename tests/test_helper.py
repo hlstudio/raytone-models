@@ -138,13 +138,15 @@ class HelperTests(unittest.TestCase):
         t = pathlib.Path(self.tmp.name)
         f = t / "engines.json"
         f.write_text(json.dumps({"comfyui": {"image": f"raytone/comfyui@{DIGEST}"}, "vllm": {"image": "x"}}))
-        root = lambda p: os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-        self.assertEqual(helper.local_images(f, lstat=root), {"raytone/comfyui": f"raytone/comfyui@{DIGEST}"})
-        user = lambda p: os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 1000, 0, 0, 0, 0, 0))
-        writable = lambda p: os.stat_result((stat.S_IFREG | 0o666, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-        for lstat in (user, writable):
-            self.assertEqual(helper.local_images(f, lstat=lstat), {})
-        self.assertEqual(helper.local_images(t / "missing.json", lstat=root), {})
+        open_real = lambda p, flags: os.open(p, os.O_RDONLY)
+        root = lambda fd: os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(helper.local_images(f, opener=open_real, fstat=root),
+                         {"raytone/comfyui": f"raytone/comfyui@{DIGEST}"})
+        user = lambda fd: os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 1000, 0, 0, 0, 0, 0))
+        writable = lambda fd: os.stat_result((stat.S_IFREG | 0o666, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        for fstat in (user, writable):
+            self.assertEqual(helper.local_images(f, opener=open_real, fstat=fstat), {})
+        self.assertEqual(helper.local_images(t / "missing.json", opener=open_real, fstat=root), {})
 
     def test_stop_refuses_a_bad_id(self):
         with self.assertRaises(helper.HelperError):

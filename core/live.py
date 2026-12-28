@@ -96,8 +96,10 @@ def gpu(*, platform=None):
     """Optional first-device readings. Unsupported fields stay unavailable, never zero."""
     if platform is not None and platform.is_amd:
         reads = _amd_gpu(platform)
+        # Capacity from the certified GTT pool is a valid AMD reading even when no busy,
+        # temperature or power file was available: keep it instead of returning None.
         known = [k for k in ("busy", "temperature", "watts") if k in reads]
-        return reads if known else None
+        return reads if known or reads.get("capacity_source") else None
     try:
         text = subprocess.check_output(
             ["nvidia-smi", "--id=0", "--query-gpu=utilization.gpu,temperature.gpu,power.draw",

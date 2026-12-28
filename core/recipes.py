@@ -335,9 +335,10 @@ def fetch_commands(recipe):
 
 
 def default_dirs(*extra, platform=None, policy=None):
-    # An AMD gfx1151 host reads only the AMD catalog, and only when the root-owned opt-in is on.
-    # There is no fallback to the Spark delivery, and with AMD disabled nothing is offered.
-    if platform is not None and platform.is_amd:
+    # Any AMD host (certified or not) reads only the AMD catalog, and only when the root-owned
+    # opt-in is on. There is no fallback to the Spark delivery, and with AMD disabled nothing
+    # is offered.
+    if platform is not None and platform.is_amd_host:
         policy = policy if policy is not None else platform_mod.Policy()
         return [delivery.AMD_DIRECTORY] if policy.amd_enabled else []
     # An incomplete delivery must report missing components, never fall back to a stock variant.
@@ -367,7 +368,7 @@ def available(dirs=None, allowed_signers=ALLOWED_SIGNERS, *, platform=None, poli
     if dirs is None:
         dirs = default_dirs(platform=platform, policy=policy)
     dirs = [pathlib.Path(d) for d in dirs]
-    if (platform is not None and platform.is_amd and policy is not None and policy.amd_enabled
+    if (platform is not None and platform.is_amd_host and policy is not None and policy.amd_enabled
             and dirs == [pathlib.Path(delivery.AMD_DIRECTORY)] and not pathlib.Path(delivery.AMD_DIRECTORY).is_dir()):
         raise RecipeError(f"AMD recipe catalog {delivery.AMD_DIRECTORY} is missing")
     good, bad = {}, []

@@ -55,6 +55,18 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         self.assertIn(f"-t raytone/vllm-flashnext:local {d}", self.log.read_text())
         self.assertEqual(json.loads(self.engines.read_text())["vllm-flashnext"]["image"], f"raytone/vllm-flashnext@{ID}")
 
+    def test_amd_engine_names_record_their_platform_and_arch(self):
+        d = pathlib.Path(self.tmp.name) / "amd"
+        d.mkdir()
+        (d / "Dockerfile").write_text("FROM x\n")
+        for name, arch in (("scene-cpu-amd64", "amd64"), ("llamacpp-amd-gfx1151", "x86_64")):
+            r = self.run_script(name, str(d))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rec = json.loads(self.engines.read_text())[name]
+            self.assertEqual((rec["platform"], rec["cpu_arch"], rec["image"]), ("amd-gfx1151", arch, f"raytone/{name}@{ID}"))
+        r = self.run_script("comfyui")
+        self.assertNotIn("platform", json.loads(self.engines.read_text())["comfyui"])
+
     def test_names_follow_the_spec(self):
         # From Codex's review of PR #13: a name the spec refuses must not build
         d = pathlib.Path(self.tmp.name) / "x"

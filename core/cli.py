@@ -106,20 +106,26 @@ def _engines(files=None):
     return out
 
 
-# An AMD gfx1151 host runs separate engine records: the CPU image is the amd64 build, the GPU
-# engines have their own -amd-gfx1151 repositories. The logical engine name stays the same.
-AMD_ENGINE_KEYS = {"scene-cpu": "scene-cpu-amd64"}
+# An AMD gfx1151 host runs separate engine records: the CPU image is the shared amd64 build
+# for all four scene-cpu engines, the GPU engines have their own -amd-gfx1151 repositories.
+# The logical engine name stays the same.
+AMD_CPU_ENGINES = (*sorted(spec_mod.SCENE_CPU), "scene-cpu")
+AMD_ENGINE_KEYS = {name: "scene-cpu-amd64" for name in AMD_CPU_ENGINES}
 
 
 def amd_engine_key(engine):
     return AMD_ENGINE_KEYS.get(engine, f"{engine}-amd-gfx1151")
 
 
+def _amd_host(platform):
+    return platform is not None and platform.is_amd_host
+
+
 def select_image(engine, *, platform, entries):
     """The configured image for a plain `start`. On an AMD host only the separate AMD image
     record counts; the NVIDIA/Spark default entry is never used as a fallback."""
     entries = entries or {}
-    if platform is not None and platform.is_amd:
+    if _amd_host(platform):
         return ((entries.get(amd_engine_key(engine)) or {}).get("image")) or None
     return ((entries.get(engine) or {}).get("image")) or None
 
@@ -216,7 +222,7 @@ class Env:
         self.home = pathlib.Path(self.home or pathlib.Path.home())
         if self.platform is None:
             self.platform = platform_mod.detect()
-        if self.policy is None and self.platform is not None and self.platform.is_amd:
+        if self.policy is None and _amd_host(self.platform):
             self.policy = platform_mod.load_policy()
         if self.inspect_image is None:
             self.inspect_image = platform_mod.inspect_image
@@ -349,7 +355,7 @@ def cmd_start(a, env):
     plat = getattr(env, "platform", None)
     image = a.image or select_image(a.engine, platform=plat, entries=env.engines)
     if not image:
-        if plat is not None and plat.is_amd:
+        if _amd_host(plat):
             raise SystemExit(f"no AMD gfx1151 image recorded for {a.engine} "
                              f"(expected engines.json key {amd_engine_key(a.engine)})")
         raise SystemExit(f"no image configured for {a.engine}")
@@ -467,7 +473,7 @@ def _matching(r, env):
 
 def cmd_recipes(env):
     plat = getattr(env, "platform", None)
-    amd = plat is not None and plat.is_amd
+    amd = _amd_host(plat)
     try:
         good, bad = _recipes(env)
     except recipes.RecipeError as e:
@@ -475,7 +481,8 @@ def cmd_recipes(env):
             raise
         return {"recipes": [], "refused": [], "scenes": [], "platform": plat.to_json(),
                 "catalog": {"profile": delivery.PROFILE_AMD, "expected": sorted(delivery.AMD_IDS),
-                            "present": [], "missing": sorted(delivery.AMD_IDS), "error": str(e)}}
+                            "present": [], "missing": sorted(delivery.AMD_IDS), "error": str(e),
+                            "stages": {k: sorted(v) for k, v in delivery.STAGES.items()}}}
     out = []
     for r in good:
         st = recipes.status(r, env.hf_home)
@@ -491,13 +498,14 @@ def cmd_recipes(env):
         present = {r.id for r in good}
         result["platform"] = plat.to_json()
         result["catalog"] = {"profile": delivery.PROFILE_AMD, "expected": sorted(delivery.AMD_IDS),
-                             "present": sorted(present), "missing": sorted(delivery.AMD_IDS - present)}
+                             "present": sorted(present), "missing": sorted(delivery.AMD_IDS - present),
+                             "stages": {k: sorted(v) for k, v in delivery.STAGES.items()}}
     return result
 
 
 def cmd_scene(a, env):
     plat = getattr(env, "platform", None)
-    if plat is not None and plat.is_amd:
+    if _amd_host(plat):
         # Spark scene presets are not part of the AMD delivery; refuse before any side effect
         raise SystemExit("Scenes are not available on the AMD gfx1151 delivery; apply recipes or start engines")
     # The same session lock protects requests, scene changes and package replacement.
@@ -734,7 +742,7 @@ def cmd_ollama(a, env):
 
 def cmd_engines(env):
     plat = getattr(env, "platform", None)
-    amd = plat is not None and plat.is_amd
+    amd = _amd_host(plat)
     if env.recipe_dirs == [delivery.DIRECTORY] or (amd and env.recipe_dirs == [delivery.AMD_DIRECTORY]):
         # The same runtime can have several builds (vLLM), or serve four roles (scene-cpu).
         try:

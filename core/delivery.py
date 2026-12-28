@@ -20,12 +20,27 @@ SCENES = {
     "media": ("z-image-turbo", "pi-h3"),
     "kb": ("muse-glimmer-15-30b", "embeddinggemma-2", "bge-reranker-v2-m3", "pp-ocrv6"),
 }
-IDS = frozenset(rid for group in SCENES.values() for rid in group)
+# Frozen Spark delivery IDs (12), listed explicitly rather than derived from the scene presets:
+# a scene edit must never silently change the delivery contract.
+IDS = frozenset({
+    "qwen38-27b-coder", "z-image-turbo", "sensevoice-small", "kokoro-82m", "pp-ocrv6",
+    "embeddinggemma-2", "bge-reranker-v2-m3", "ace-step1-5",
+    "qwen4-35b-a3b", "nemochonk-nano-95b-a7b", "pi-h3", "muse-glimmer-15-30b",
+})
 # The AMD acceptance set is the 12 Spark delivery IDs plus qwen36-35b, spelled out here rather
 # than derived from scenes. Stage deliveries are subsets of this list; coverage is always
 # reported against all 13.
 AMD_TARGETS = frozenset(IDS | {"qwen36-35b"})
 AMD_IDS = frozenset(f"{PROFILE_AMD}-{rid}" for rid in AMD_TARGETS)
+# Expected deliveries per stage (codex ruling of 2026-12-28): S0 CPU, S2 five LLMs, S3 embedding,
+# S4 media. S1 (small GGUF probe) is a technical probe and not part of the 13.
+STAGES = {
+    "s0": frozenset({"bge-reranker-v2-m3", "kokoro-82m", "pp-ocrv6", "sensevoice-small"}),
+    "s2": frozenset({"qwen4-35b-a3b", "qwen38-27b-coder", "qwen36-35b",
+                     "muse-glimmer-15-30b", "nemochonk-nano-95b-a7b"}),
+    "s3": frozenset({"embeddinggemma-2"}),
+    "s4": frozenset({"z-image-turbo", "pi-h3", "ace-step1-5"}),
+}
 
 
 @dataclasses.dataclass(frozen=True)
