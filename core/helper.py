@@ -43,7 +43,7 @@ CACHE = pathlib.Path("/var/cache/raytone-models")
 ENGINE_USER = "raytone-engine"                 # created by the package (sysusers.d)
 ENGINE_GROUPS = ("video", "render")            # /dev/nvmap and /dev/dri on the Thor
 STORE_ROOT = "/var/lib/raytone-models/"
-# AMD gfx1151: the GPU permit (schema 2 gpu-handoff.json) and the two-lock host protocol.
+# AMD gfx1151: the GPU permit (schemas 2-4 gpu-handoff.json) and the two-lock host protocol.
 # gpu.lock serialises the check -> register -> start step; gpu-run.lock is taken by the unit's
 # ExecStart (run_argv) and inherited by the docker run process, so it is held for the engine's
 # whole life.  start() does not release gpu.lock until ExecStart has taken gpu-run.lock.  The
@@ -133,8 +133,9 @@ def _check_image(s, local_images, *, platform=None, inspect=None, entries=None):
 
 HANDOFF_SCHEMA = 2
 HANDOFF_SCHEMA_3 = 3
-HANDOFF_SCHEMAS = (HANDOFF_SCHEMA, HANDOFF_SCHEMA_3)
-HANDOFF_MODES = ("shared-probe", "exclusive")
+HANDOFF_SCHEMA_4 = 4
+HANDOFF_SCHEMAS = (HANDOFF_SCHEMA, HANDOFF_SCHEMA_3, HANDOFF_SCHEMA_4)
+HANDOFF_MODES = ("shared-probe", "exclusive", "workstation")
 # Schema 3 binds the engine: a profile is admitted only for these engines (capability whitelist)
 # and the fields follow the engine's capability.  llamacpp keeps the schema 2 rules (a root-level
 # GGUF model_file and a positive max_tokens the in-image guard enforces); comfyui has neither a
@@ -144,6 +145,21 @@ HANDOFF_MODES = ("shared-probe", "exclusive")
 # guard accepts and how many submissions it may take.  The helper passes both to the AMD image's
 # raytone-comfyui guard (--single-task/--max-tasks), which admits exactly that workflow and
 # refuses every other submission route; nothing else can reach ComfyUI's /prompt.
+#
+# Schema 4 is the catalog permit: "profiles" is a list of the schema 3 profile shape, each with
+# its own unique "profile_id".  One root file covers several models of a workstation; an instance
+# is admitted only when exactly ONE profile admits it (no match and more than one match are both
+# refused), and the matched profile supplies the cap, task admission, budgets and deadline to the
+# start gate, run_argv and the watch supervisor alike.
+#
+# Mode "workstation" is the root-explicit desktop mode: the render node may be held by the
+# desktop's own display clients without binding them by pid (they restart and open DRM clients
+# freely), while /dev/kfd must have no holder and no external GPU work (Strata, gpuworks agent)
+# may be running.  It does not try to prove from process names or uids that no external compute
+# is present; those two kernel-level facts, the global single-GPU gate lock, the per-profile
+# budget/floors and the deadline supervisor are kept.  A workstation record names no
+# external_identities.  Schema 2 keeps its original two modes; schemas 3 and 4 may be
+# workstation records.
 PROFILE_ENGINES = ("llamacpp", "comfyui")
 TASK_KEYS = ("workflow_sha256", "max_tasks")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")          # a full digest: exactly 64 chars, no newline
@@ -190,15 +206,16 @@ class HandoffProfile:
 @dataclasses.dataclass(frozen=True)
 class Handoff:
     schema: int
-    mode: str                   # "shared-probe" or "exclusive"
+    mode: str                   # "shared-probe", "exclusive" or "workstation"
     host: str
     pci_bdf: str
     confirmed_by: str
     decision_ref: str
     expires: int
-    profile_id: str
-    profile: HandoffProfile
+    profile_id: str             # the one profile (schema 2/3); None in a schema 4 catalog until selected
+    profile: HandoffProfile     # None in a schema 4 catalog until selected
     external_identities: tuple  # ExternalIdentity, shared-probe only
+    profiles: tuple = ()        # schema 4 only: ((profile_id, HandoffProfile), ...) sorted by id
 
 
 def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
@@ -206,9 +223,10 @@ def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
         return None
     if schema not in HANDOFF_SCHEMAS:
         return None
+    named_engine = schema in (HANDOFF_SCHEMA_3, HANDOFF_SCHEMA_4)
     if schema == HANDOFF_SCHEMA:
         if "engine" in raw:
-            return None             # a profile naming an engine is schema 3, never read as schema 2
+            return None             # a profile naming an engine is schema 3/4, never read as schema 2
         engine = None
     else:
         engine = raw.get("engine")
@@ -219,8 +237,8 @@ def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
     for v in (image, snapshot):
         if not (isinstance(v, str) and v.strip()):
             return None
-    if schema == HANDOFF_SCHEMA_3 and engine not in PROFILE_ENGINES:
-        return None                 # schema 3 profiles name their engine; unknown engines refused
+    if named_engine and engine not in PROFILE_ENGINES:
+        return None                 # schema 3/4 profiles name their engine; unknown engines refused
     if not isinstance(args, dict):
         return None
     for k, v in args.items():
@@ -232,7 +250,7 @@ def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
             continue
         return None
     task = ()
-    if schema == HANDOFF_SCHEMA_3 and engine == "comfyui":
+    if named_engine and engine == "comfyui":
         # comfyui has no model-file argument and no token-capped server: both fields are null
         # and a comfyui profile carries no arguments (the instance must therefore run with none).
         # Its work is bounded by a task admission instead: exactly one workflow digest and a
@@ -288,29 +306,63 @@ def _handoff_identity(raw):
 
 
 def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
-    """The GPU permit: a root-owned JSON record (schema 2, or schema 3 which also names the
-    engine its profile covers) naming this host, its PCI function, who confirmed the permit and
-    until when (epoch seconds), the decision it rests on, the one profile it covers (image, model
-    snapshot, engine-specific file/token fields, argument bounds, memory cap) and, for mode
-    "shared-probe", the external Strata processes it allows to keep the GPU.  Schema 2 keeps its
-    original llamacpp-only meaning; a schema 3 profile names its engine and may only bind engines
-    of PROFILE_ENGINES.  Anything else means no permit."""
+    """The GPU permit: a root-owned JSON record naming this host, its PCI function, who confirmed
+    the permit and until when (epoch seconds), the decision it rests on and what it covers.  A
+    schema 2 record covers one llamacpp profile under mode "exclusive" or "shared-probe"; a schema
+    3 record also names the engine its profile covers (PROFILE_ENGINES) and may be a mode
+    "workstation" record; a schema 4 record is the catalog: "profiles" is a non-empty list of
+    schema 3 profile objects, each with its own unique "profile_id", and no top-level
+    profile/profile_id.  A workstation record names no external_identities; an exclusive record
+    none either; a shared-probe record lists the external Strata processes it allows to keep the
+    GPU and desktop identities bound by (pid, starttime, uid, exe).  Anything else, including
+    mixed or duplicated shapes, means no permit."""
     data = platform_mod.read_root_json(path, opener=opener, fstat=fstat)
     schema = data.get("schema") if isinstance(data, dict) else None
     if not data or isinstance(schema, bool) or schema not in HANDOFF_SCHEMAS:
         return None
     mode, host, bdf = data.get("mode"), data.get("host"), data.get("pci_bdf")
-    by, ref, pid = data.get("confirmed_by"), data.get("decision_ref"), data.get("profile_id")
+    by, ref = data.get("confirmed_by"), data.get("decision_ref")
     expires = data.get("expires")
     if mode not in HANDOFF_MODES:
         return None
-    if not all(isinstance(v, str) and v.strip() for v in (host, bdf, by, ref, pid)):
+    if schema == HANDOFF_SCHEMA and mode == "workstation":
+        return None                 # schema 2 keeps its original two modes
+    if not all(isinstance(v, str) and v.strip() for v in (host, bdf, by, ref)):
         return None
     if not (isinstance(expires, int) and not isinstance(expires, bool)):
         return None
-    profile = _handoff_profile(data.get("profile"), schema)
-    if profile is None:
-        return None
+    profile = profile_id = None
+    profiles = ()
+    if schema == HANDOFF_SCHEMA_4:
+        if "profile" in data or "profile_id" in data:
+            return None             # a catalog names its profiles only in "profiles"
+        raw_profiles = data.get("profiles")
+        if not isinstance(raw_profiles, list) or not raw_profiles:
+            return None
+        items = []
+        for raw in raw_profiles:
+            if not isinstance(raw, dict):
+                return None
+            pid = raw.get("profile_id")
+            if not (isinstance(pid, str) and pid.strip()):
+                return None
+            prof = _handoff_profile({k: v for k, v in raw.items() if k != "profile_id"}, schema)
+            if prof is None:
+                return None
+            items.append((pid.strip(), prof))
+        if len({pid for pid, _ in items}) != len(items):
+            return None             # duplicate profile ids: the catalog does not say which is meant
+        profiles = tuple(sorted(items, key=lambda item: item[0]))
+    else:
+        if "profiles" in data:
+            return None             # a catalog shape in a single-profile schema
+        profile_id = data.get("profile_id")
+        if not (isinstance(profile_id, str) and profile_id.strip()):
+            return None
+        profile = _handoff_profile(data.get("profile"), schema)
+        if profile is None:
+            return None
+        profile_id = profile_id.strip()
     raw_ids = data.get("external_identities", [])
     if not isinstance(raw_ids, list):
         return None
@@ -322,12 +374,12 @@ def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
         identities.append(ident)
     if len({i.pid for i in identities}) != len(identities):
         return None
-    if mode == "exclusive" and identities:
+    if mode in ("exclusive", "workstation") and identities:
         return None
     if mode == "shared-probe" and not identities:
         return None
-    return Handoff(schema, mode, host, bdf, by.strip(), ref.strip(), expires, pid.strip(), profile,
-                   tuple(identities))
+    return Handoff(schema, mode, host, bdf, by.strip(), ref.strip(), expires, profile_id, profile,
+                   tuple(identities), profiles)
 
 
 def _proc_identity(pid_dir):
@@ -529,8 +581,8 @@ def _proc_identity_now(pid_dir):
     return uid, exe, int(fields[19])
 
 
-def _check_profile(handoff, s):
-    """The instance must be the profile the permit names, or stricter: same engine (schema 3),
+def _check_profile_one(profile_id, p, s):
+    """The instance must be the profile the permit names, or stricter: same engine (schema 3/4),
     same image, same model snapshot and (for llamacpp) model file, the same argument names with
     values no greater than the permit's (a numeric bound is an upper limit; flags and choices
     must be equal), no instance env, and a memory cap no larger than the permit's (no cap is not
@@ -538,31 +590,30 @@ def _check_profile(handoff, s):
     engine's spec allows; a llamacpp profile binds its root-level GGUF file name and generation
     cap, a comfyui profile has no model-file and no token cap (the instance must therefore carry
     neither a model-file argument nor arguments at all, since the profile carries none)."""
-    p = handoff.profile
     if p.engine is not None:
         if p.engine != s.engine:
-            raise HelperError(f"the GPU permit {handoff.profile_id} is for engine {p.engine}, not {s.engine}")
+            raise HelperError(f"the GPU permit {profile_id} is for engine {p.engine}, not {s.engine}")
         base = p.image.split("@", 1)[0]
         allowed_images = spec_mod.ENGINES.get(p.engine, {}).get("images", ())
         if not spec_mod._image_allowed(base, allowed_images):
-            raise HelperError(f"the GPU permit {handoff.profile_id} names image {base}, not an image of {p.engine}")
+            raise HelperError(f"the GPU permit {profile_id} names image {base}, not an image of {p.engine}")
     if p.image != s.image:
-        raise HelperError(f"the GPU permit {handoff.profile_id} is for image {p.image}, not {s.image}")
+        raise HelperError(f"the GPU permit {profile_id} is for image {p.image}, not {s.image}")
     if p.snapshot != s.model:
-        raise HelperError(f"the GPU permit {handoff.profile_id} is for snapshot {p.snapshot}, not {s.model}")
+        raise HelperError(f"the GPU permit {profile_id} is for snapshot {p.snapshot}, not {s.model}")
     if p.engine is None or p.engine == "llamacpp":
         if s.args.get("model-file") != p.model_file:
-            raise HelperError(f"the GPU permit {handoff.profile_id} is for model file {p.model_file!r}, "
+            raise HelperError(f"the GPU permit {profile_id} is for model file {p.model_file!r}, "
                               f"not {s.args.get('model-file')!r}")
     elif "model-file" in s.args:
-        raise HelperError(f"the GPU permit {handoff.profile_id} (engine {p.engine}) takes no model-file")
+        raise HelperError(f"the GPU permit {profile_id} (engine {p.engine}) takes no model-file")
     allowed = dict(p.args)
     extra = sorted(set(s.args) - set(allowed) - {"model-file"})
     if extra:
-        raise HelperError(f"args outside the GPU permit {handoff.profile_id}: {', '.join(extra)}")
+        raise HelperError(f"args outside the GPU permit {profile_id}: {', '.join(extra)}")
     missing = sorted(set(allowed) - set(s.args))
     if missing:
-        raise HelperError(f"args the GPU permit {handoff.profile_id} requires are missing: {', '.join(missing)}")
+        raise HelperError(f"args the GPU permit {profile_id} requires are missing: {', '.join(missing)}")
     for k, limit in allowed.items():
         v = s.args.get(k)
         if isinstance(limit, bool):
@@ -572,37 +623,74 @@ def _check_profile(handoff, s):
         else:
             ok = v == limit
         if not ok:
-            raise HelperError(f"arg {k}={v!r} is outside the GPU permit {handoff.profile_id} (max {limit!r})")
+            raise HelperError(f"arg {k}={v!r} is outside the GPU permit {profile_id} (max {limit!r})")
     if s.env:
-        raise HelperError(f"the GPU permit {handoff.profile_id} does not allow instance env: {', '.join(sorted(s.env))}")
+        raise HelperError(f"the GPU permit {profile_id} does not allow instance env: {', '.join(sorted(s.env))}")
     if not (isinstance(s.memory_gib, int) and not isinstance(s.memory_gib, bool) and 0 < s.memory_gib <= p.memory_gib):
-        raise HelperError(f"memory_gib {s.memory_gib!r} is outside the GPU permit {handoff.profile_id} "
+        raise HelperError(f"memory_gib {s.memory_gib!r} is outside the GPU permit {profile_id} "
                           f"(max {p.memory_gib})")
+
+
+
+
+def _select_profile(handoff, s):
+    """The permit's profile for this instance.  A schema 2/3 record has one profile, which must
+    admit the instance (the error says how it does not).  A schema 4 catalog is searched: exactly
+    one profile must admit the instance and its id and profile are returned in the handoff (the
+    caller then uses that profile's cap, task admission, budgets and deadline); no match and more
+    than one match (an ambiguous catalog) are both refused."""
+    if handoff.schema != HANDOFF_SCHEMA_4:
+        _check_profile_one(handoff.profile_id, handoff.profile, s)
+        return handoff
+    matched, problems = [], []
+    for pid, prof in handoff.profiles:
+        try:
+            _check_profile_one(pid, prof, s)
+        except HelperError as e:
+            problems.append(str(e))
+        else:
+            matched.append((pid, prof))
+    if not matched:
+        if len(handoff.profiles) == 1:
+            raise HelperError(problems[0])
+        raise HelperError(f"no profile of the GPU permit admits this instance: {problems[0]}")
+    if len(matched) > 1:
+        raise HelperError("the GPU permit is ambiguous: profiles "
+                          + ", ".join(pid for pid, _ in matched) + " all admit this instance")
+    pid, prof = matched[0]
+    return dataclasses.replace(handoff, profile_id=pid, profile=prof)
+
+
+def _check_profile(handoff, s):
+    """The permitted profile for the instance (see _select_profile); kept as the name of the
+    profile check entry point and returns the handoff carrying the selected profile."""
+    return _select_profile(handoff, s)
 
 
 def _check_gpu_permit(platform, spec, *, handoff_path=HANDOFF_PATH, hostname=None, now=None,
                       handoff_opener=os.open, handoff_fstat=os.fstat):
-    """The static permit gate, checked before anything is stopped or started: a root-owned schema 2
-    permit for this host and PCI function, unexpired, whose profile admits this exact instance.
-    Returns the loaded permit."""
+    """The static permit gate, checked before anything is stopped or started: a root-owned schema
+    2, 3 or 4 permit for this host and PCI function, unexpired, whose profile (for schema 4: the
+    one profile of the catalog that admits this instance, and only when exactly one does) admits
+    this exact instance.  Returns the loaded permit carrying that profile."""
     handoff = load_handoff(handoff_path, opener=handoff_opener, fstat=handoff_fstat)
     host = socket.gethostname() if hostname is None else hostname
     now = time.time() if now is None else now
     if handoff is None:
         raise HelperError(f"no valid GPU permit record at {handoff_path} (root-owned JSON, schema "
                           f"{' or '.join(str(x) for x in HANDOFF_SCHEMAS)}: "
-                          "mode shared-probe|exclusive, host, pci_bdf, confirmed_by, decision_ref, expires, "
-                          "profile_id, profile{image, snapshot, model_file, args, memory_gib, max_tokens, "
-                          "gpu_budget_gib, gtt_free_floor_gib, mem_free_floor_gib, deadline_s[, engine]}, "
-                          "comfyui profiles also task{workflow_sha256, max_tasks}, external_identities)")
+                          "mode shared-probe|exclusive|workstation, host, pci_bdf, confirmed_by, decision_ref, "
+                          "expires, then profile_id + profile{image, snapshot, model_file, args, memory_gib, "
+                          "max_tokens, gpu_budget_gib, gtt_free_floor_gib, mem_free_floor_gib, deadline_s[, "
+                          "engine]} or, schema 4 only, profiles[{profile_id, image, snapshot, ...}], comfyui "
+                          "profiles also task{workflow_sha256, max_tasks}, external_identities)")
     if handoff.host != host:
         raise HelperError(f"GPU permit record is for {handoff.host}, not {host}")
     if handoff.pci_bdf != platform.pci_bdf:
         raise HelperError(f"GPU permit record is for {handoff.pci_bdf}, not {platform.pci_bdf}")
     if handoff.expires <= now:
         raise HelperError("the GPU permit record has expired")
-    _check_profile(handoff, spec)
-    return handoff
+    return _select_profile(handoff, spec)
 
 
 def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd"):
@@ -610,8 +698,11 @@ def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd"
     names, each still with the recorded pid, start time, uid and executable, may run on the GPU;
     the render node may only be held by a process the permit binds (Strata or desktop identity,
     re-verified now) and the compute device /dev/kfd only by a bound Strata process; every other
-    external user or device holder is refused."""
+    external user or device holder is refused.  workstation: no external GPU work may be running
+    and /dev/kfd must have no holder; the render node may be held by the desktop's display
+    clients without pid binding."""
     shared = handoff.mode == "shared-probe"
+    workstation = handoff.mode == "workstation"
     strata = {i.pid: i for i in handoff.external_identities if i.kind == "strata"} if shared else {}
     bound = {i.pid: i for i in handoff.external_identities} if shared else {}
     for u in external_gpu_users(proc_root):
@@ -624,8 +715,11 @@ def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd"
         if seen != (ident.uid, ident.exe, ident.starttime):
             raise HelperError(f"external GPU work is running: strata pid {u['pid']} does not match the "
                               "identity recorded in the GPU permit")
-    holders = (device_holders([kfd_node], proc_root, allowed=strata)
-               + device_holders([platform.render_node], proc_root, allowed=bound))
+    if workstation:
+        holders = device_holders([kfd_node], proc_root)        # render holders are the desktop's
+    else:
+        holders = (device_holders([kfd_node], proc_root, allowed=strata)
+                   + device_holders([platform.render_node], proc_root, allowed=bound))
     if holders:
         raise HelperError("the GPU device is held by: "
                           + ", ".join(f"{h['comm'] or '?'} pid {h['pid']} ({h['device']})" for h in holders))
@@ -878,7 +972,7 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
                 reason = "the GPU permit expired"
             else:
                 try:
-                    _check_profile(handoff, s)
+                    handoff = _select_profile(handoff, s)
                 except HelperError as e:
                     reason = str(e)
                 else:

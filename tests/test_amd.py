@@ -339,6 +339,28 @@ class AmdHelperTests(unittest.TestCase):
                 permit[k] = v
         self.handoff.write_text(json.dumps(permit))
 
+    def schema4_profiles(self):
+        """The two profiles of the schema 4 test catalog: a llamacpp probe and the comfyui pi-h3."""
+        probe = {"engine": "llamacpp", "image": AMD_IMG, "snapshot": GGUF, "model_file": "Qwen3-0.6B-Q4_K_M.gguf",
+                 "args": dict(self.PERMIT_ARGS), "memory_gib": 64, "max_tokens": 64, **self.BUDGET}
+        comfy = {"engine": "comfyui", "image": COMFY_IMG, "snapshot": H3, "model_file": None, "args": {},
+                 "memory_gib": 50, "max_tokens": None,
+                 "task": {"workflow_sha256": TASK_SHA, "max_tasks": 1}, **self.BUDGET}
+        return probe, comfy
+
+    def write_handoff4(self, profiles=None, **over):
+        """A schema 4 catalog permit, mode workstation by default; profiles: [(profile_id, profile)]."""
+        if profiles is None:
+            profiles = list(zip(("qwen3-probe", "pi-h3"), self.schema4_profiles()))
+        permit = {"schema": 4, "mode": "workstation",
+                  "host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0", "confirmed_by": "levin",
+                  "decision_ref": "C:/TEMP/reviews/rm_amd_decision6.txt", "expires": 2000,
+                  "profiles": [{"profile_id": pid, **prof} for pid, prof in profiles],
+                  "external_identities": []}
+        for k, v in over.items():
+            permit[k] = v
+        self.handoff.write_text(json.dumps(permit))
+
     def shared_permit(self, identities):
         """identities: [(pid, exe)] of fake Strata processes created with uid=1000, starttime=1234."""
         self.write_handoff(mode="shared-probe", external_identities=[
@@ -1089,6 +1111,251 @@ class AmdHelperTests(unittest.TestCase):
                                      "memory_gib": 64, "max_tokens": None}, profile_id="qwen3-probe")
         with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
             self.start(amd_gpu_spec())
+
+
+    def test_schema4_catalog_selects_the_unique_profile_for_each_engine(self):
+        probe, comfy = self.schema4_profiles()
+        self.write_handoff4()
+        handoff = helper.load_handoff(self.handoff, fstat=root_fstat())
+        self.assertEqual((handoff.schema, handoff.mode), (4, "workstation"))
+        self.assertIsNone(handoff.profile)
+        self.assertIsNone(handoff.profile_id)            # nothing is selected until an instance is checked
+        self.assertEqual([pid for pid, _ in handoff.profiles], ["pi-h3", "qwen3-probe"])
+        # the llamacpp instance is admitted by its own profile: cap recorded, --n-predict passed
+        self.start(amd_gpu_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
+        self.assertEqual((self.run / "qwen38-27b.watch-cap").read_text(), "64")
+        self.assertFalse((self.run / "qwen38-27b.watch-task").exists())
+        argv = helper.run_argv("qwen38-27b", **self.paths)
+        self.assertEqual(argv[-2:], ["--n-predict", "64"])
+        helper._RUN_LOCK_FDS.pop().close()
+        # the comfyui instance is admitted by its own profile: task admission recorded and passed
+        self.calls.clear()
+        self.start(amd_comfy_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@pi-h3.service"])
+        self.assertFalse((self.run / "pi-h3.watch-cap").exists())
+        self.assertEqual((self.run / "pi-h3.watch-task").read_text(), f"{TASK_SHA}:1")
+        argv = helper.run_argv("pi-h3", **self.paths)
+        self.assertEqual(argv[-4:], ["--single-task", TASK_SHA, "--max-tasks", "1"])
+        helper._RUN_LOCK_FDS.pop().close()
+        # a model the catalog does not cover is refused, and nothing is stopped or started
+        self.calls.clear()
+        with self.assertRaisesRegex(helper.HelperError,
+                                    r"no profile of the GPU permit admits this instance: the GPU permit pi-h3 is for engine comfyui, not llamacpp"):
+            self.start(amd_gpu_spec(model=SNAPSHOT))
+        self.assertEqual(self.calls, [])
+        # a single-profile catalog reports that profile's own reason (same as a single permit)
+        self.write_handoff4([("probe-a", {**probe, "memory_gib": 1})])
+        with self.assertRaisesRegex(helper.HelperError, "memory_gib 64 is outside the GPU permit probe-a \\(max 1\\)"):
+            self.start(amd_gpu_spec())
+
+    def test_schema4_catalog_refuses_ambiguity_and_malformed_records(self):
+        probe, comfy = self.schema4_profiles()
+        # two profiles that both admit the instance: an ambiguous catalog is refused
+        self.write_handoff4([("probe-a", probe), ("probe-b", {**probe, "max_tokens": 128})])
+        with self.assertRaisesRegex(helper.HelperError,
+                                    r"the GPU permit is ambiguous: profiles probe-a, probe-b all admit this instance"):
+            self.start(amd_gpu_spec())
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.run / "instances").exists())
+        # a profile whose bounds exclude the instance is not a match: the one remaining profile decides
+        self.write_handoff4([("probe-a", probe), ("probe-small", {**probe, "memory_gib": 32})])
+        self.start(amd_gpu_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
+        self.assertEqual((self.run / "qwen38-27b.watch-cap").read_text(), "64")
+        self.calls.clear()
+        # the two axes: a catalog may be exclusive, and schema 3 may be a workstation record;
+        # schema 2 keeps its original two modes and does not know workstation
+        base = {"schema": 4, "mode": "workstation", "host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0",
+                "confirmed_by": "levin", "decision_ref": "C:/TEMP/reviews/rm_amd_decision6.txt", "expires": 2000,
+                "profiles": [{"profile_id": "qwen3-probe", **probe}, {"profile_id": "pi-h3", **comfy}],
+                "external_identities": []}
+        drop = object()
+
+        def write(**over):
+            d = json.loads(json.dumps(base))
+            for k, v in over.items():
+                if v is drop:
+                    d.pop(k, None)
+                else:
+                    d[k] = v
+            self.handoff.write_text(json.dumps(d))
+
+        write(mode="exclusive")
+        self.assertEqual(helper.load_handoff(self.handoff, fstat=root_fstat()).mode, "exclusive")
+        self.write_handoff3(mode="workstation")
+        self.assertEqual(helper.load_handoff(self.handoff, fstat=root_fstat()).mode, "workstation")
+        self.write_handoff(mode="workstation")           # schema 2 + workstation: no permit
+        cases = [
+            ("schema 2 workstation", None),
+            ("no profiles", {"profiles": drop}),
+            ("empty profiles", {"profiles": []}),
+            ("profiles not a list", {"profiles": {"qwen3-probe": probe}}),
+            ("profile not an object", {"profiles": ["qwen3-probe"]}),
+            ("profile without id", {"profiles": [probe, {"profile_id": "pi-h3", **comfy}]}),
+            ("profile id blank", {"profiles": [{"profile_id": "  ", **probe}]}),
+            ("profile id not a string", {"profiles": [{"profile_id": 7, **probe}]}),
+            ("duplicate profile ids", {"profiles": [{"profile_id": "x", **probe}, {"profile_id": "x", **comfy}]}),
+            ("duplicate ids after strip", {"profiles": [{"profile_id": "x", **probe}, {"profile_id": " x ", **comfy}]}),
+            ("unknown engine", {"profiles": [{"profile_id": "x", **{**probe, "engine": "sglang"}}]}),
+            ("comfy without task", {"profiles": [{"profile_id": "x", **{k: v for k, v in comfy.items() if k != "task"}}]}),
+            ("llamacpp null cap", {"profiles": [{"profile_id": "x", **{**probe, "max_tokens": None}}]}),
+            ("top-level profile_id", {"profile_id": "qwen3-probe"}),
+            ("top-level profile", {"profile": probe}),
+            ("single-profile schema with a catalog", {"schema": 3}),
+            ("unknown schema", {"schema": 5}),
+            ("boolean schema", {"schema": True}),
+            ("shared-probe without identities", {"mode": "shared-probe"}),
+            ("unknown mode", {"mode": "desktop"}),
+            ("workstation with identities", {"external_identities": [
+                {"kind": "desktop", "pid": 1899, "starttime": 1, "uid": 1000, "exe": "/usr/bin/Hyprland"}]}),
+        ]
+        for name, over in cases:
+            with self.subTest(name):
+                if over is None:
+                    self.write_handoff(mode="workstation")
+                else:
+                    write(**over)
+                with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
+                    self.start(amd_gpu_spec())
+        self.assertEqual(self.calls, [])
+
+    def test_workstation_mode_allows_unbound_desktop_render_holders_but_no_compute(self):
+        probe, comfy = self.schema4_profiles()
+        # the desktop's display clients hold the render node; a workstation catalog does not bind them
+        self.fake_proc(1899, "Hyprland", ["/usr/bin/Hyprland"], uid=1000, fds=[str(self.render)])
+        self.fake_proc(500, "quickshell", ["/usr/bin/quickshell"], uid=1000, fds=[str(self.render)])
+        self.fake_proc(4699, "chrome", ["/opt/google/chrome/chrome"], uid=1000, fds=[str(self.render)])
+        self.write_handoff4()
+        self.start(amd_gpu_spec())
+        self.assertIn(["start", "raytone-engine@qwen38-27b.service"], self.calls)
+        self.calls.clear()
+        # the desktop restarting (new pid, new executable) or opening another DRM client does not invalidate it
+        self.fake_proc(7001, "Hyprland", ["/usr/sbin/Hyprland-next"], uid=1000, starttime=77, fds=[str(self.render)])
+        shutil.rmtree(self.proc / "1899")
+        self.start(amd_gpu_spec())
+        self.assertIn(["start", "raytone-engine@qwen38-27b.service"], self.calls)
+        self.calls.clear()
+        # a holder of the compute device is refused, whoever it is ...
+        self.fake_proc(600, "python3", ["python3", "train.py"], uid=1000, fds=[str(self.kfd)])
+        with self.assertRaisesRegex(helper.HelperError, r"the GPU device is held by: python3 pid 600"):
+            self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "600")
+        # ... including the desktop itself opening /dev/kfd
+        self.fake_proc(7001, "Hyprland", ["/usr/sbin/Hyprland-next"], uid=1000, starttime=77,
+                       fds=[str(self.render), str(self.kfd)])
+        with self.assertRaisesRegex(helper.HelperError, r"the GPU device is held by: Hyprland pid 7001"):
+            self.start(amd_gpu_spec())
+        self.fake_proc(7001, "Hyprland", ["/usr/sbin/Hyprland-next"], uid=1000, starttime=77, fds=[str(self.render)])
+        # external GPU work is refused without being named or bound by the permit
+        self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata", "--serve"], uid=1000)
+        with self.assertRaisesRegex(helper.HelperError, "external GPU work is running: strata pid 23352"):
+            self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "23352")
+        self.fake_proc(400, "gpuworks-agent", ["/usr/local/bin/gpuworks-agent", "run"])
+        with self.assertRaisesRegex(helper.HelperError, "external GPU work is running: gpuworks-agent pid 400"):
+            self.start(amd_gpu_spec())
+        shutil.rmtree(self.proc / "400")
+        self.assertEqual(self.calls, [])
+        # a schema 3 single-profile workstation permit applies the same rule
+        self.write_handoff3(mode="workstation", profile=probe, profile_id="qwen3-probe")
+        self.start(amd_gpu_spec())
+        self.assertIn(["start", "raytone-engine@qwen38-27b.service"], self.calls)
+        self.calls.clear()
+        # a shared-probe catalog still binds its identities: only the bound desktop client may hold the render node
+        shutil.rmtree(self.proc / "500")
+        shutil.rmtree(self.proc / "4699")
+        desktop = {"kind": "desktop", "pid": 7001, "starttime": 77, "uid": 1000, "exe": "/usr/sbin/Hyprland-next"}
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", comfy)], mode="shared-probe",
+                            external_identities=[desktop])
+        self.start(amd_gpu_spec())
+        self.assertIn(["start", "raytone-engine@qwen38-27b.service"], self.calls)
+        self.calls.clear()
+        self.fake_proc(500, "quickshell", ["/usr/bin/quickshell"], uid=1000, fds=[str(self.render)])
+        with self.assertRaisesRegex(helper.HelperError, r"device is held by: quickshell pid 500"):
+            self.start(amd_gpu_spec())
+        self.assertEqual(self.calls, [])
+
+    def test_watch_supervisor_follows_the_schema4_catalog_profile(self):
+        spec_json = spec.load(amd_gpu_spec()).to_json()
+        reg = self.run / "instances"
+        reg.mkdir(parents=True, exist_ok=True)
+        entry = reg / "qwen38-27b.json"
+        tok = "c" * 32
+        report = self.run / f"qwen38-27b.{tok[:8]}.watch.json"
+        ready = self.run / "qwen38-27b.watch-ready"
+        token_file = self.run / "qwen38-27b.watch-token"
+        cap_file = self.run / "qwen38-27b.watch-cap"
+
+        def run_watch(**over):
+            self.calls.clear()
+            if report.exists():
+                report.unlink()
+            entry.write_text(spec_json)
+            token_file.write_text(tok)
+            cap_file.write_text("64")
+            t = {"v": 1000}
+            kw = dict(token=tok, run_dir=self.run, handoff_path=self.handoff,
+                      hostname="raytone-gmktec-evox3", platform_probe=lambda: self.plat, systemctl=self.calls.append,
+                      now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
+                      handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                      instance_usage=lambda plat, proc_root, allowed: self.instance_used,
+                      proc_root=self.proc, lock_path=self.lock, max_ticks=8)
+            kw.update(over)
+            return helper.watch("qwen38-27b", **kw)
+
+        def expect(reason, **over):
+            self.calls.clear()
+            if ready.exists():
+                ready.unlink()
+            got = run_watch(**over)
+            self.assertEqual(got, reason)
+            self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+            self.assertFalse(entry.exists() or token_file.exists() or ready.exists() or cap_file.exists())
+            self.assertEqual(json.loads(report.read_text())["stopped_reason"], reason)
+
+        probe, comfy = self.schema4_profiles()
+        far = {**comfy, "snapshot": SNAPSHOT}
+        # the matched profile admits the instance; an edit to another catalog profile does not concern it
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", comfy)], expires=5000)
+        def edit_other(s):
+            self.write_handoff4([("qwen3-probe", probe), ("pi-h3", {**far, "memory_gib": 1})], expires=5000)
+        self.assertIsNone(run_watch(max_ticks=3, sleep=edit_other))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(ready.read_text(), tok)
+        self.assertTrue(entry.exists())
+        # the matched profile tightened its generation cap: the running guard still enforces 64
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", far)], expires=5000)
+        def tighten(s):
+            self.write_handoff4([("qwen3-probe", {**probe, "max_tokens": 16}), ("pi-h3", far)], expires=5000)
+        expect("the GPU permit changed the generation cap; the running engine enforces the cap it was started with (64)",
+               sleep=tighten)
+        # no catalog profile admits the registered instance any more
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", far)], expires=5000)
+        def drop(s):
+            self.write_handoff4([("embed", {**probe, "snapshot": SNAPSHOT}), ("pi-h3", far)], expires=5000)
+        expect(f"no profile of the GPU permit admits this instance: the GPU permit embed is for snapshot "
+               f"{SNAPSHOT}, not {GGUF}", sleep=drop)
+        # a catalog rewritten while running so that two profiles admit the instance: ambiguous, refused
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", far)], expires=5000)
+        def ambiguous(s):
+            self.write_handoff4([("qwen3-probe", probe), ("probe-loose", {**probe, "max_tokens": 128}),
+                                 ("pi-h3", far)], expires=5000)
+        expect("the GPU permit is ambiguous: profiles probe-loose, qwen3-probe all admit this instance", sleep=ambiguous)
+        # a corrupt catalog (duplicate ids) is no permit: the supervisor stops the engine
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", far)], expires=5000)
+        def corrupt(s):
+            self.write_handoff4([("qwen3-probe", probe), ("qwen3-probe", probe)], expires=5000)
+        expect("the GPU permit is removed or invalid", sleep=corrupt)
+        # the matched profile's own budget and deadline are the ones the supervisor enforces
+        self.write_handoff4([("qwen3-probe", {**probe, "gpu_budget_gib": 1}), ("pi-h3", far)], expires=5000)
+        expect("the instance's attributed GPU usage 2147483648 B is over the 1 GiB budget",
+               instance_usage=lambda plat, proc_root, allowed: 2 * (1 << 30))
+        self.write_handoff4([("qwen3-probe", {**probe, "deadline_s": 50}), ("pi-h3", far)], expires=5000)
+        expect("the permit deadline of 50 s has passed")
+        # the whole catalog expires
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", far)], expires=1050)
+        expect("the GPU permit expired")
 
     def test_watch_supervisor_keeps_a_comfyui_generation_without_a_token_cap(self):
         spec_json = spec.load(amd_comfy_spec()).to_json()
