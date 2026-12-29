@@ -248,6 +248,7 @@ class AmdHelperTests(unittest.TestCase):
         self.mem_avail = 80 * (1 << 30)
         self.handoff = t / "gpu-handoff.json"
         self.proc = t / "proc"; self.proc.mkdir()
+        self.containers = t / "containers"; self.containers.mkdir()
         self.lock = t / "gpu.lock"
         self.run_lock = t / "gpu-run.lock"
         self.inspect_result = platform_mod.ImageInfo(DIGEST, "linux", "amd64")
@@ -361,16 +362,29 @@ class AmdHelperTests(unittest.TestCase):
             permit[k] = v
         self.handoff.write_text(json.dumps(permit))
 
+    def far_comfy(self, comfy):
+        return {**comfy, "snapshot": SNAPSHOT}
+
     def shared_permit(self, identities):
         """identities: [(pid, exe)] of fake Strata processes created with uid=1000, starttime=1234."""
         self.write_handoff(mode="shared-probe", external_identities=[
             {"kind": "strata", "pid": pid, "starttime": 1234, "uid": 1000, "exe": exe} for pid, exe in identities])
 
-    def fake_proc(self, pid, comm, argv, fds=(), uid=0, starttime=1234, exe=None, fdinfo=None):
+    def fake_container(self, instance_id, cid):
+        """The Docker state directory entry of a running engine container raytone-<instance_id>;
+        returns the cgroup-scope suffix its processes carry in /proc/<pid>/cgroup."""
+        d = self.containers / cid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.v2.json").write_text(json.dumps(
+            {"ID": cid, "Name": f"/raytone-{instance_id}", "State": {"Running": True, "Pid": 805215}}))
+        return f"docker-{cid}.scope"
+
+    def fake_proc(self, pid, comm, argv, fds=(), uid=0, starttime=1234, exe=None, fdinfo=None, cgroup=None):
         d = self.proc / str(pid)
         shutil.rmtree(d, ignore_errors=True)
         (d / "fd").mkdir(parents=True, exist_ok=True)
         (d / "comm").write_text(comm + "\n")
+        (d / "cgroup").write_text((cgroup or "0::/user.slice/user-1000.slice/session-1.scope") + "\n")
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
         (d / "status").write_text(f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         # /proc/<pid>/stat: fields after the comm; starttime is field 22 (index 19 after ")")
@@ -779,7 +793,7 @@ class AmdHelperTests(unittest.TestCase):
                                        handoff_fstat=root_fstat(),
                                        usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                                        instance_usage=lambda plat, proc_root, allowed: 0,
-                                       proc_root=self.proc, lock_path=self.lock, max_ticks=2))
+                                       proc_root=self.proc, kfd_node=self.kfd, containers_root=self.containers, lock_path=self.lock, max_ticks=2))
         self.assertEqual(self.calls, [])
         self.assertTrue(entry.exists())
         self.assertEqual(token_file.read_text(), second)
@@ -1276,6 +1290,32 @@ class AmdHelperTests(unittest.TestCase):
             self.start(amd_gpu_spec())
         self.assertEqual(self.calls, [])
 
+
+    def test_execstart_refuses_a_cap_changed_after_the_supervisor_recorded_it(self):
+        probe, comfy = self.schema4_profiles()
+        self.write_handoff4()
+        self.start(amd_gpu_spec())
+        self.assertEqual((self.run / "qwen38-27b.watch-cap").read_text(), "64")
+        # the catalog is rewritten to another cap after start recorded 64 and before ExecStart
+        # reads it: ExecStart must refuse -- even if the permit were restored before the first
+        # watch tick, a guard started with 128 would look consistent with a recorded 64 later
+        self.write_handoff4([("qwen3-probe", {**probe, "max_tokens": 128}), ("pi-h3", comfy)])
+        with self.assertRaisesRegex(helper.HelperError, r"generation cap changed while the instance was "
+                                    r"starting \(the supervisor recorded 64, the permit now admits 128\); start it again"):
+            helper.run_argv("qwen38-27b", **self.paths)
+        self.assertEqual(helper._RUN_LOCK_FDS, [])
+        self.assertIsNone(helper._run_lock_info(self.run_lock))   # the refused ExecStart took no run lock
+        # edits to another profile of the catalog do not concern this instance
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", {**self.far_comfy(comfy), "max_tokens": None})])
+        argv = helper.run_argv("qwen38-27b", **self.paths)
+        self.assertEqual(argv[-2:], ["--n-predict", "64"])
+        helper._RUN_LOCK_FDS.pop().close()
+        # a missing record (a generation that recorded no cap) is refused as well
+        (self.run / "qwen38-27b.watch-cap").unlink()
+        with self.assertRaisesRegex(helper.HelperError, r"generation cap changed while the instance was "
+                                    r"starting \(the supervisor recorded None, the permit now admits 64\); start it again"):
+            helper.run_argv("qwen38-27b", **self.paths)
+
     def test_watch_supervisor_follows_the_schema4_catalog_profile(self):
         spec_json = spec.load(amd_gpu_spec()).to_json()
         reg = self.run / "instances"
@@ -1300,7 +1340,7 @@ class AmdHelperTests(unittest.TestCase):
                       now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
-                      proc_root=self.proc, lock_path=self.lock, max_ticks=8)
+                      proc_root=self.proc, kfd_node=self.kfd, containers_root=self.containers, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("qwen38-27b", **kw)
 
@@ -1386,7 +1426,7 @@ class AmdHelperTests(unittest.TestCase):
                       now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
-                      proc_root=self.proc, lock_path=self.lock, max_ticks=8)
+                      proc_root=self.proc, kfd_node=self.kfd, containers_root=self.containers, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("pi-h3", **kw)
 
@@ -1452,6 +1492,117 @@ class AmdHelperTests(unittest.TestCase):
         # the hard deadline from start
         self.write_handoff3(expires=5000)
         expect("the permit deadline of 300 s has passed")
+
+
+    def test_watch_supervisor_rechecks_external_compute_while_running(self):
+        spec_json = spec.load(amd_gpu_spec()).to_json()
+        reg = self.run / "instances"
+        reg.mkdir(parents=True, exist_ok=True)
+        entry = reg / "qwen38-27b.json"
+        tok = "d" * 32
+        report = self.run / f"qwen38-27b.{tok[:8]}.watch.json"
+        ready = self.run / "qwen38-27b.watch-ready"
+        token_file = self.run / "qwen38-27b.watch-token"
+        cap_file = self.run / "qwen38-27b.watch-cap"
+        cid = "ab" * 32
+        own_scope = self.fake_container("qwen38-27b", cid)
+
+        def run_watch(**over):
+            self.calls.clear()
+            if report.exists():
+                report.unlink()
+            entry.write_text(spec_json)
+            token_file.write_text(tok)
+            cap_file.write_text("64")
+            t = {"v": 1000}
+            kw = dict(token=tok, run_dir=self.run, handoff_path=self.handoff,
+                      hostname="raytone-gmktec-evox3", platform_probe=lambda: self.plat, systemctl=self.calls.append,
+                      now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
+                      handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                      instance_usage=lambda plat, proc_root, allowed: self.instance_used,
+                      proc_root=self.proc, kfd_node=self.kfd, containers_root=self.containers,
+                      lock_path=self.lock, max_ticks=8)
+            kw.update(over)
+            return helper.watch("qwen38-27b", **kw)
+
+        def expect(reason, **over):
+            self.calls.clear()
+            if ready.exists():
+                ready.unlink()
+            got = run_watch(**over)
+            self.assertEqual(got, reason)
+            self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+            self.assertFalse(entry.exists() or token_file.exists() or ready.exists() or cap_file.exists())
+            self.assertEqual(json.loads(report.read_text())["stopped_reason"], reason)
+
+        self.write_handoff4()
+        # the instance's own container processes hold /dev/kfd and the render node: attributed by
+        # their container cgroup, they are not external holders
+        self.fake_proc(800, "llama-server-guard", ["llama-server", "-m", "/hf/x.gguf"], uid=961,
+                       fds=[str(self.kfd), str(self.render)], cgroup=f"0::/system.slice/{own_scope}")
+        # the desktop's display client restarts during the run: still admitted in workstation mode
+        self.fake_proc(7001, "Hyprland", ["/usr/sbin/Hyprland"], uid=1000, fds=[str(self.render)])
+        self.assertIsNone(run_watch(max_ticks=4))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(ready.read_text(), tok)
+        self.assertTrue(entry.exists())
+        # a new display client opening the render node later: still the desktop's, admitted
+        def new_display_client(s):
+            self.fake_proc(500, "quickshell", ["/usr/bin/quickshell"], uid=1000, fds=[str(self.render)])
+        self.assertIsNone(run_watch(max_ticks=4, sleep=new_display_client))
+        self.assertEqual(self.calls, [])
+        # an external process opens the compute device after the instance became ready: stopped
+        self.write_handoff4()
+        def external_kfd(s):
+            self.fake_proc(600, "python3", ["python3", "train.py"], uid=1000, fds=[str(self.kfd)])
+        expect(f"the GPU device is held by: python3 pid 600 ({self.kfd})", sleep=external_kfd)
+        shutil.rmtree(self.proc / "600")
+        # ... even one that also holds the render node
+        def external_both(s):
+            self.fake_proc(601, "python3", ["python3", "train.py"], uid=1000, fds=[str(self.kfd), str(self.render)])
+        expect(f"the GPU device is held by: python3 pid 601 ({self.kfd})", sleep=external_both)
+        shutil.rmtree(self.proc / "601")
+        # external GPU work appearing after ready (Strata, the gpuworks agent): stopped
+        self.write_handoff4()
+        def strata(s):
+            self.fake_proc(23352, "strata-host", ["/opt/strata/bin/strata", "--serve"], uid=1000, fds=[str(self.kfd)])
+        expect("external GPU work is running: strata pid 23352", sleep=strata)
+        shutil.rmtree(self.proc / "23352")
+        self.write_handoff4()
+        def gpuworks(s):
+            self.fake_proc(400, "gpuworks-agent", ["/usr/local/bin/gpuworks-agent", "run"])
+        expect("external GPU work is running: gpuworks-agent pid 400", sleep=gpuworks)
+        shutil.rmtree(self.proc / "400")
+        # a holder whose cgroup cannot be read makes the attribution fail closed
+        self.write_handoff4()
+        def unreadable(s):
+            self.fake_proc(602, "python3", ["python3", "train.py"], uid=1000, fds=[str(self.kfd)])
+            (self.proc / "602" / "cgroup").unlink()
+            (self.proc / "602" / "cgroup").mkdir()
+        self.calls.clear()
+        got = run_watch(sleep=unreadable)
+        self.assertTrue(got and got.startswith(f"cannot read {self.proc / '602' / 'cgroup'} to attribute"),
+                        got)
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        shutil.rmtree(self.proc / "602")
+        # an unreadable container record fails closed as well
+        self.write_handoff4()
+        bad = self.containers / cid / "config.v2.json"
+        bad.write_text("{not json")
+        expect(f"{bad} is unreadable; cannot attribute the instance's GPU processes")
+        shutil.rmtree(self.containers / cid)
+        self.fake_container("qwen38-27b", cid)
+        # a shared-probe permit admits the instance's own container holders plus the bound
+        # identities, and stops as soon as an unbound compute-device holder appears
+        desktop = {"kind": "desktop", "pid": 7001, "starttime": 1234, "uid": 1000, "exe": "/usr/sbin/Hyprland"}
+        shutil.rmtree(self.proc / "500")
+        self.write_handoff4(mode="shared-probe", external_identities=[desktop])
+        self.assertIsNone(run_watch(max_ticks=4))
+        self.assertEqual(self.calls, [])
+        self.write_handoff4(mode="shared-probe", external_identities=[desktop])
+        def unbound_kfd(s):
+            self.fake_proc(603, "python3", ["python3", "other.py"], uid=1000, fds=[str(self.kfd)])
+        expect(f"the GPU device is held by: python3 pid 603 ({self.kfd})", sleep=unbound_kfd)
 
     def test_instance_gpu_usage_attributes_clients_and_refuses_ambiguity(self):
         def fdinfo(cid, gtt, pdev="0000:66:00.0"):
@@ -1530,7 +1681,7 @@ class AmdHelperTests(unittest.TestCase):
                       now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
-                      proc_root=self.proc, lock_path=self.lock, max_ticks=8)
+                      proc_root=self.proc, kfd_node=self.kfd, containers_root=self.containers, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("qwen38-27b", **kw)
 
@@ -1827,7 +1978,8 @@ class AmdHelperTests(unittest.TestCase):
                                       systemctl=self.calls.append, now=lambda: 1000, sleep=lambda s: None,
                                       handoff_fstat=root_fstat(),
                                       usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
-                                      instance_usage=inst, proc_root=self.proc, lock_path=self.lock,
+                                      instance_usage=inst, proc_root=self.proc, kfd_node=self.kfd,
+                                      containers_root=self.containers, lock_path=self.lock,
                                       max_ticks=1), None)
         self.assertEqual(seen["allowed"], [23352])
 

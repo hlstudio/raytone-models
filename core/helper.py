@@ -49,6 +49,9 @@ STORE_ROOT = "/var/lib/raytone-models/"
 # whole life.  start() does not release gpu.lock until ExecStart has taken gpu-run.lock.  The
 # locks order raytone-models' own operations only; they cannot constrain an external scheduler.
 HANDOFF_PATH = pathlib.Path("/etc/raytone-models/gpu-handoff.json")
+# Docker's per-container state directory (root only): the supervisor uses it to recognise the
+# processes of its own engine container (docker run --name raytone-<id>) among the /dev/kfd holders.
+DOCKER_CONTAINERS = pathlib.Path("/var/lib/docker/containers")
 GPU_LOCK = pathlib.Path("/run/raytone-models/gpu.lock")
 GPU_RUN_LOCK = pathlib.Path("/run/raytone-models/gpu-run.lock")
 
@@ -318,7 +321,7 @@ def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
     mixed or duplicated shapes, means no permit."""
     data = platform_mod.read_root_json(path, opener=opener, fstat=fstat)
     schema = data.get("schema") if isinstance(data, dict) else None
-    if not data or isinstance(schema, bool) or schema not in HANDOFF_SCHEMAS:
+    if not data or not isinstance(schema, int) or isinstance(schema, bool) or schema not in HANDOFF_SCHEMAS:
         return None
     mode, host, bdf = data.get("mode"), data.get("host"), data.get("pci_bdf")
     by, ref = data.get("confirmed_by"), data.get("decision_ref")
@@ -693,14 +696,71 @@ def _check_gpu_permit(platform, spec, *, handoff_path=HANDOFF_PATH, hostname=Non
     return _select_profile(handoff, spec)
 
 
-def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd"):
+def _instance_cgroup_scope(instance_id, *, containers_root=DOCKER_CONTAINERS):
+    """The systemd cgroup scope of the instance's engine container (`docker run --name
+    raytone-<id>`): the Docker state directory names the container by that name and its
+    processes' /proc/<pid>/cgroup is "docker-<container id>.scope".  Returns that scope name, or
+    None when no such container exists (yet or any more).  An unreadable or inconsistent state
+    directory raises: attributing device holders must not silently go either way."""
+    name = f"/raytone-{instance_id}"
+    root = pathlib.Path(containers_root)
+    try:
+        entries = sorted(root.iterdir(), key=lambda d: d.name)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise HelperError(f"cannot inspect {root} to attribute the instance's GPU processes: {e}") from None
+    found = set()
+    for d in entries:
+        cfg = d / "config.v2.json"
+        try:
+            text = cfg.read_text(errors="replace")
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise HelperError(f"cannot read {cfg} to attribute the instance's GPU processes: {e}") from None
+        try:
+            data = json.loads(text)
+        except ValueError:
+            raise HelperError(f"{cfg} is unreadable; cannot attribute the instance's GPU processes") from None
+        if not isinstance(data, dict) or data.get("Name") != name:
+            continue
+        cid = data.get("ID")
+        if not (isinstance(cid, str) and _SHA256_RE.fullmatch(cid) and cid == d.name):
+            raise HelperError(f"{cfg} does not name a valid container of its own directory; "
+                              "cannot attribute the instance's GPU processes")
+        found.add(f"docker-{cid}.scope")
+    if len(found) > 1:
+        raise HelperError(f"more than one Docker container is named {name[1:]}; "
+                          "cannot attribute the instance's GPU processes")
+    return found.pop() if found else None
+
+
+def _in_container_scope(proc_root, pid, scope):
+    """Whether process `pid` belongs to the container cgroup `scope` (read from its
+    /proc/<pid>/cgroup).  A process that exited meanwhile is not attributed; an unreadable
+    cgroup file makes the attribution fail closed."""
+    path = pathlib.Path(proc_root) / str(pid) / "cgroup"
+    try:
+        return scope in path.read_text(errors="replace")
+    except FileNotFoundError:
+        if path.parent.exists():
+            raise HelperError(f"cannot read {path} to attribute the instance's GPU processes") from None
+        return False
+    except OSError as e:
+        raise HelperError(f"cannot read {path} to attribute the instance's GPU processes: {e}") from None
+
+
+def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd", own_scope=None):
     """exclusive: nothing external on the GPU.  shared-probe: only the Strata processes the permit
     names, each still with the recorded pid, start time, uid and executable, may run on the GPU;
     the render node may only be held by a process the permit binds (Strata or desktop identity,
     re-verified now) and the compute device /dev/kfd only by a bound Strata process; every other
     external user or device holder is refused.  workstation: no external GPU work may be running
     and /dev/kfd must have no holder; the render node may be held by the desktop's display
-    clients without pid binding."""
+    clients without pid binding.  own_scope (the supervisor's running instance): device holders
+    whose process is in that container cgroup are the instance itself, not external holders; it
+    is None before the container exists (the start gate), so nothing is exempt there."""
     shared = handoff.mode == "shared-probe"
     workstation = handoff.mode == "workstation"
     strata = {i.pid: i for i in handoff.external_identities if i.kind == "strata"} if shared else {}
@@ -720,6 +780,8 @@ def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd"
     else:
         holders = (device_holders([kfd_node], proc_root, allowed=strata)
                    + device_holders([platform.render_node], proc_root, allowed=bound))
+    if own_scope is not None:
+        holders = [h for h in holders if not _in_container_scope(proc_root, h["pid"], own_scope)]
     if holders:
         raise HelperError("the GPU device is held by: "
                           + ", ".join(f"{h['comm'] or '?'} pid {h['pid']} ({h['device']})" for h in holders))
@@ -917,18 +979,21 @@ def _default_watcher_start(instance_id, token, *, run_dir=RUN_DIR, run=subproces
 def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hostname=None,
           platform_probe=platform_mod.detect, systemctl=_systemctl, now=time.time, sleep=time.sleep, poll=1.0,
           handoff_opener=os.open, handoff_fstat=os.fstat, usage=gpu_usage, instance_usage=instance_gpu_usage,
-          proc_root="/proc", lock_path=GPU_LOCK, max_ticks=None):
+          proc_root="/proc", kfd_node="/dev/kfd", containers_root=DOCKER_CONTAINERS, lock_path=GPU_LOCK,
+          max_ticks=None):
     """Root lifecycle supervisor for one GPU instance (`raytone-models-helper watch ID --token T`),
     a transient systemd unit whose ExecStopPost is `watch-ended`.
 
     Until the instance is unregistered, or a newer generation's token replaces this one, it
     re-reads the permit every `poll` seconds and stops the engine (two-phase `stop` under the GPU
     gate; the engine unit has Restart=no, so it is not restarted) as soon as the permit is
-    removed, replaced or expired, no longer admits the registered instance, the deadline from
-    start has passed, the GPU telemetry cannot be read, the GTT free pool or host MemAvailable is
-    under its floors, or the instance's attributed GPU memory (DRM clients on the certified PCI
-    function other than the permit's own Strata identities) is over gpu_budget_gib or cannot be
-    attributed.  The ready marker ID.watch-ready (content: the token) is written after the first
+    removed, replaced or expired, no longer admits the registered instance, external GPU work
+    is running or a device is held by someone other than the permit allows (the instance's own
+    container processes are recognised as such by their cgroup and are not external), the deadline
+    from start has passed, the GPU telemetry cannot be read, the GTT free pool or host
+    MemAvailable is under its floors, or the instance's attributed GPU memory (DRM clients on the
+    certified PCI function other than the permit's own Strata identities) is over gpu_budget_gib
+    or cannot be attributed.  The ready marker ID.watch-ready (content: the token) is written after the first
     tick that passes every check.  The stop reason goes to ID.<token8>.watch.json.  Returns the
     stop reason, or None when the instance ended on its own or a newer generation took over."""
     _check_id(instance_id)
@@ -990,6 +1055,16 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
                                   f"the task it was started with ({task})")
         if reason is None:
             p = handoff.profile
+            # the external rules are enforced for the whole run, not only at the start gate: no
+            # external GPU work and no external device holder, except the permit's bound identities
+            # (shared-probe) and, in workstation mode, the desktop's render-node clients; the
+            # instance's own container processes are attributed by their cgroup scope
+            try:
+                own_scope = _instance_cgroup_scope(instance_id, containers_root=containers_root)
+                _check_external(handoff, plat, proc_root=proc_root, kfd_node=kfd_node, own_scope=own_scope)
+            except HelperError as e:
+                reason = str(e)
+        if reason is None:
             if t - started > p.deadline_s:
                 reason = f"the permit deadline of {p.deadline_s} s has passed"
             else:
@@ -1575,6 +1650,16 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
                                   f"(the supervisor recorded {recorded}, the permit now admits {current}); start it again")
             task = dict(handoff.profile.task)
             task_args = ["--single-task", task["workflow_sha256"], "--max-tasks", str(task["max_tasks"])]
+        elif handoff.profile.max_tokens is not None:
+            # the cap the supervisor recorded when this generation started must still be the cap
+            # this ExecStart passes to the guard.  A permit rewritten while the instance was
+            # starting -- even one restored before the first watch tick -- must not start a guard
+            # with another cap: missing record or mismatch refuses the start.
+            recorded = _read_text(_cap_path(run_dir, s.id))
+            current = str(handoff.profile.max_tokens)
+            if recorded != current:
+                raise HelperError(f"the GPU permit's generation cap changed while the instance was starting "
+                                  f"(the supervisor recorded {recorded}, the permit now admits {current}); start it again")
         # Held until docker run exits (inherited across execvp) and tagged with this instance id;
         # a second GPU engine or a restart while it runs is refused by the same lock.
         _RUN_LOCK_FDS.append(_acquire_run_lock(run_lock_path, s.id))
