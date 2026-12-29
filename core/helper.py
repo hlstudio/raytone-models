@@ -49,9 +49,13 @@ STORE_ROOT = "/var/lib/raytone-models/"
 # whole life.  start() does not release gpu.lock until ExecStart has taken gpu-run.lock.  The
 # locks order raytone-models' own operations only; they cannot constrain an external scheduler.
 HANDOFF_PATH = pathlib.Path("/etc/raytone-models/gpu-handoff.json")
-# Docker's per-container state directory (root only): the supervisor uses it to recognise the
-# processes of its own engine container (docker run --name raytone-<id>) among the /dev/kfd holders.
+# Docker's per-container state directory (root only) and daemon configuration: the supervisor
+# uses them to recognise the processes of its own engine container (docker run --name
+# raytone-<id>) among the /dev/kfd holders.  The directory is <data-root>/containers of the
+# root-owned /etc/docker/daemon.json (default /var/lib/docker/containers); a configuration that
+# exists but cannot be trusted refuses the start instead of guessing.
 DOCKER_CONTAINERS = pathlib.Path("/var/lib/docker/containers")
+DOCKER_CONFIG = pathlib.Path("/etc/docker/daemon.json")
 GPU_LOCK = pathlib.Path("/run/raytone-models/gpu.lock")
 GPU_RUN_LOCK = pathlib.Path("/run/raytone-models/gpu-run.lock")
 
@@ -696,12 +700,60 @@ def _check_gpu_permit(platform, spec, *, handoff_path=HANDOFF_PATH, hostname=Non
     return _select_profile(handoff, spec)
 
 
-def _instance_cgroup_scope(instance_id, *, containers_root=DOCKER_CONTAINERS):
-    """The systemd cgroup scope of the instance's engine container (`docker run --name
-    raytone-<id>`): the Docker state directory names the container by that name and its
-    processes' /proc/<pid>/cgroup is "docker-<container id>.scope".  Returns that scope name, or
-    None when no such container exists (yet or any more).  An unreadable or inconsistent state
-    directory raises: attributing device holders must not silently go either way."""
+def _docker_containers_dir(config_path=DOCKER_CONFIG, *, opener=os.open, fstat=os.fstat):
+    """Docker's container state directory <data-root>/containers from the trusted daemon
+    configuration: the default is /var/lib/docker/containers and a missing daemon.json means the
+    defaults; a daemon.json that exists but is not a root-owned, not group/other-writable JSON
+    object, or that names a data-root that is not an absolute path without "..", is refused."""
+    p = pathlib.Path(config_path)
+    try:
+        p.lstat()
+    except FileNotFoundError:
+        return DOCKER_CONTAINERS
+    except OSError as e:
+        raise HelperError(f"cannot inspect {p} to locate Docker's container state: {e}") from None
+    data = platform_mod.read_root_json(p, opener=opener, fstat=fstat)
+    if data is None:
+        raise HelperError(f"{p} is not a root-owned JSON object; cannot locate Docker's container state "
+                          "(only the default /var/lib/docker layout is supported otherwise)")
+    root = data.get("data-root", "/var/lib/docker")
+    if not (isinstance(root, str) and root.startswith("/") and ".." not in pathlib.PurePosixPath(root).parts):
+        raise HelperError(f"{p} names an unusable data-root {root!r}; cannot locate Docker's container state")
+    return pathlib.Path(root) / "containers"
+
+
+def _cgroup_paths(proc_root, pid):
+    """The distinct host cgroup paths of process `pid` from /proc/<pid>/cgroup (each line's
+    hierarchy:controllers:path), or None when the process has exited.  An unreadable or
+    meaningless cgroup file is an error: attribution fails closed."""
+    path = pathlib.Path(proc_root) / str(pid) / "cgroup"
+    try:
+        text = path.read_text(errors="replace")
+    except FileNotFoundError:
+        if path.parent.exists():
+            raise HelperError(f"cannot read {path} to attribute the instance's GPU processes") from None
+        return None
+    except OSError as e:
+        raise HelperError(f"cannot read {path} to attribute the instance's GPU processes: {e}") from None
+    paths = set()
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[2].startswith("/"):
+            paths.add(parts[2])
+    if not paths:
+        raise HelperError(f"{path} names no cgroup path to attribute the instance's GPU processes")
+    return paths
+
+
+def _instance_cgroup_scope(instance_id, *, containers_root=DOCKER_CONTAINERS, proc_root="/proc"):
+    """The full host cgroup path of the instance's engine container (`docker run --name
+    raytone-<id>`), e.g. /system.slice/docker-<container id>.scope.  The container is found by
+    that name in Docker's state directory (the directory name is the container ID); a running
+    container's state names its init process, whose /proc/<pid>/cgroup gives the cgroup path the
+    kernel placed the container in -- the exact path, not a name pattern: a user can create a
+    delegated cgroup with the same scope name elsewhere in the hierarchy.  Returns None when no
+    such container exists or it is not running (nothing to attribute to it).  An unreadable or
+    inconsistent state directory, or an init process not in its own docker scope, raises."""
     name = f"/raytone-{instance_id}"
     root = pathlib.Path(containers_root)
     try:
@@ -710,7 +762,7 @@ def _instance_cgroup_scope(instance_id, *, containers_root=DOCKER_CONTAINERS):
         return None
     except OSError as e:
         raise HelperError(f"cannot inspect {root} to attribute the instance's GPU processes: {e}") from None
-    found = set()
+    found = []
     for d in entries:
         cfg = d / "config.v2.json"
         try:
@@ -729,26 +781,44 @@ def _instance_cgroup_scope(instance_id, *, containers_root=DOCKER_CONTAINERS):
         if not (isinstance(cid, str) and _SHA256_RE.fullmatch(cid) and cid == d.name):
             raise HelperError(f"{cfg} does not name a valid container of its own directory; "
                               "cannot attribute the instance's GPU processes")
-        found.add(f"docker-{cid}.scope")
+        found.append((cfg, cid, data.get("State")))
     if len(found) > 1:
         raise HelperError(f"more than one Docker container is named {name[1:]}; "
                           "cannot attribute the instance's GPU processes")
-    return found.pop() if found else None
+    if not found:
+        return None
+    cfg, cid, state = found[0]
+    if not isinstance(state, dict) or state.get("Running") is not True:
+        return None                     # not running: any device holder is external
+    pid = state.get("Pid")
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+        raise HelperError(f"{cfg} names no running container process (Pid {pid!r}); "
+                          "cannot attribute the instance's GPU processes")
+    paths = _cgroup_paths(proc_root, pid)
+    if paths is None:
+        return None                     # the container process is already gone
+    scope = f"docker-{cid}.scope"
+    if len(paths) != 1:
+        raise HelperError(f"the container process {pid} has no single cgroup path ({', '.join(sorted(paths))}); "
+                          "cannot attribute the instance's GPU processes")
+    own = next(iter(paths))
+    parent, _, leaf = own.rpartition("/")
+    if leaf != scope or not parent or own.startswith("/user.slice/"):
+        raise HelperError(f"the container process {pid} is not in its Docker scope {scope} ({own}); "
+                          "cannot attribute the instance's GPU processes")
+    return own
 
 
-def _in_container_scope(proc_root, pid, scope):
-    """Whether process `pid` belongs to the container cgroup `scope` (read from its
-    /proc/<pid>/cgroup).  A process that exited meanwhile is not attributed; an unreadable
-    cgroup file makes the attribution fail closed."""
-    path = pathlib.Path(proc_root) / str(pid) / "cgroup"
-    try:
-        return scope in path.read_text(errors="replace")
-    except FileNotFoundError:
-        if path.parent.exists():
-            raise HelperError(f"cannot read {path} to attribute the instance's GPU processes") from None
+def _in_container_scope(proc_root, pid, own_scope):
+    """Whether process `pid` runs in the container's cgroup: the host cgroup path in its
+    /proc/<pid>/cgroup must be `own_scope` (the exact path established from the container's init
+    process) or a cgroup below it.  A cgroup that merely carries the same scope name elsewhere
+    (a delegated user scope, a name with a prefix or suffix) is not the container.  A process
+    that exited meanwhile is not attributed; an unreadable cgroup file fails closed."""
+    paths = _cgroup_paths(proc_root, pid)
+    if paths is None:
         return False
-    except OSError as e:
-        raise HelperError(f"cannot read {path} to attribute the instance's GPU processes: {e}") from None
+    return any(p == own_scope or p.startswith(own_scope + "/") for p in paths)
 
 
 def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd", own_scope=None):
@@ -759,8 +829,9 @@ def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd"
     external user or device holder is refused.  workstation: no external GPU work may be running
     and /dev/kfd must have no holder; the render node may be held by the desktop's display
     clients without pid binding.  own_scope (the supervisor's running instance): device holders
-    whose process is in that container cgroup are the instance itself, not external holders; it
-    is None before the container exists (the start gate), so nothing is exempt there."""
+    whose process is in that container cgroup -- the exact host cgroup path of the container's
+    processes -- are the instance itself, not external holders; it is None before the container
+    exists (the start gate), so nothing is exempt there."""
     shared = handoff.mode == "shared-probe"
     workstation = handoff.mode == "workstation"
     strata = {i.pid: i for i in handoff.external_identities if i.kind == "strata"} if shared else {}
@@ -979,8 +1050,8 @@ def _default_watcher_start(instance_id, token, *, run_dir=RUN_DIR, run=subproces
 def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hostname=None,
           platform_probe=platform_mod.detect, systemctl=_systemctl, now=time.time, sleep=time.sleep, poll=1.0,
           handoff_opener=os.open, handoff_fstat=os.fstat, usage=gpu_usage, instance_usage=instance_gpu_usage,
-          proc_root="/proc", kfd_node="/dev/kfd", containers_root=DOCKER_CONTAINERS, lock_path=GPU_LOCK,
-          max_ticks=None):
+          proc_root="/proc", kfd_node="/dev/kfd", containers_root=None, docker_config=DOCKER_CONFIG,
+          lock_path=GPU_LOCK, max_ticks=None):
     """Root lifecycle supervisor for one GPU instance (`raytone-models-helper watch ID --token T`),
     a transient systemd unit whose ExecStopPost is `watch-ended`.
 
@@ -999,6 +1070,8 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
     _check_id(instance_id)
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         raise HelperError("watch requires the 32-hex generation token of its registration")
+    if containers_root is None:
+        containers_root = _docker_containers_dir(docker_config)
     entry = _registry(run_dir) / f"{instance_id}.json"
     report = _report_path(run_dir, instance_id, token)
     ready = _ready_path(run_dir, instance_id)
@@ -1060,7 +1133,8 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
             # (shared-probe) and, in workstation mode, the desktop's render-node clients; the
             # instance's own container processes are attributed by their cgroup scope
             try:
-                own_scope = _instance_cgroup_scope(instance_id, containers_root=containers_root)
+                own_scope = _instance_cgroup_scope(instance_id, containers_root=containers_root,
+                                                   proc_root=proc_root)
                 _check_external(handoff, plat, proc_root=proc_root, kfd_node=kfd_node, own_scope=own_scope)
             except HelperError as e:
                 reason = str(e)
@@ -1358,7 +1432,8 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
           policy_loader=platform_mod.load_policy, inspect=None, handoff_path=HANDOFF_PATH, lock_path=GPU_LOCK,
           run_lock_path=GPU_RUN_LOCK, handoff_opener=os.open, handoff_fstat=os.fstat,
           hostname=None, now=None, proc_root="/proc", kfd_node="/dev/kfd", run_wait=20.0, sleep=time.sleep,
-          usage=gpu_usage, watcher_start=_default_watcher_start, stop_retry=_default_stop_retry):
+          usage=gpu_usage, watcher_start=_default_watcher_start, stop_retry=_default_stop_retry,
+          docker_config=DOCKER_CONFIG):
     s = _load(text)
     plat = platform_probe()
     policy = policy_loader()
@@ -1401,6 +1476,9 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             # running instance alone
             handoff = _check_gpu_permit(plat, s, handoff_path=handoff_path, hostname=hostname, now=now,
                                         handoff_opener=handoff_opener, handoff_fstat=handoff_fstat)
+            # the supervisor recognises the instance's own GPU holders through Docker's container
+            # state and the container's cgroup; an unusable Docker layout refuses the start now
+            _docker_containers_dir(docker_config)
         if amd_gpu or (gated and _token_path(run_dir, s.id).exists()):
             # a new generation: a GPU start always, and any start (even a CPU engine) that
             # replaces a registration with a generation token (the old supervisor yields on it)
@@ -1610,7 +1688,7 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
              local_images=local_images, local_entries=local_engines, platform_probe=platform_mod.detect,
              policy_loader=platform_mod.load_policy, inspect=None, handoff_path=HANDOFF_PATH,
              handoff_opener=os.open, handoff_fstat=os.fstat, hostname=None, now=None, proc_root="/proc",
-             kfd_node="/dev/kfd", run_lock_path=GPU_RUN_LOCK, **_):
+             kfd_node="/dev/kfd", run_lock_path=GPU_RUN_LOCK, docker_config=DOCKER_CONFIG, **_):
     _check_id(instance_id)
     try:
         text = (_registry(run_dir) / f"{instance_id}.json").read_text()
@@ -1637,6 +1715,7 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
     if amd_gpu:
         handoff = _check_gpu_permit(plat, s, handoff_path=handoff_path, hostname=hostname, now=now,
                                     handoff_opener=handoff_opener, handoff_fstat=handoff_fstat)
+        _docker_containers_dir(docker_config)
         _check_external(handoff, plat, proc_root=proc_root, kfd_node=kfd_node)
         if s.engine == "comfyui":
             # The permit is read again here; the admission the supervisor recorded when this

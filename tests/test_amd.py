@@ -249,6 +249,7 @@ class AmdHelperTests(unittest.TestCase):
         self.handoff = t / "gpu-handoff.json"
         self.proc = t / "proc"; self.proc.mkdir()
         self.containers = t / "containers"; self.containers.mkdir()
+        self.docker_config = t / "daemon.json"          # absent: Docker's default layout
         self.lock = t / "gpu.lock"
         self.run_lock = t / "gpu-run.lock"
         self.inspect_result = platform_mod.ImageInfo(DIGEST, "linux", "amd64")
@@ -278,7 +279,8 @@ class AmdHelperTests(unittest.TestCase):
                           proc_root=self.proc, kfd_node=self.kfd, run_wait=0,
                           usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                           watcher_start=lambda iid, token: self.watchers.append((iid, token)),
-                          stop_retry=lambda iid, token: self.retries.append((iid, token)))
+                          stop_retry=lambda iid, token: self.retries.append((iid, token)),
+                          docker_config=self.docker_config)
 
     def tearDown(self):
         while helper._RUN_LOCK_FDS:
@@ -370,14 +372,17 @@ class AmdHelperTests(unittest.TestCase):
         self.write_handoff(mode="shared-probe", external_identities=[
             {"kind": "strata", "pid": pid, "starttime": 1234, "uid": 1000, "exe": exe} for pid, exe in identities])
 
-    def fake_container(self, instance_id, cid):
-        """The Docker state directory entry of a running engine container raytone-<instance_id>;
-        returns the cgroup-scope suffix its processes carry in /proc/<pid>/cgroup."""
+    def fake_container(self, instance_id, cid, pid=805215, running=True, init_scope=None):
+        """The Docker state directory entry of an engine container raytone-<instance_id> and its
+        init process in the fake /proc: returns the full cgroup path the container runs in."""
         d = self.containers / cid
         d.mkdir(parents=True, exist_ok=True)
         (d / "config.v2.json").write_text(json.dumps(
-            {"ID": cid, "Name": f"/raytone-{instance_id}", "State": {"Running": True, "Pid": 805215}}))
-        return f"docker-{cid}.scope"
+            {"ID": cid, "Name": f"/raytone-{instance_id}", "State": {"Running": running, "Pid": pid}}))
+        scope = init_scope if init_scope is not None else f"/system.slice/docker-{cid}.scope"
+        if running:
+            self.fake_proc(pid, "docker-init", ["/usr/bin/docker-init", "sleep"], cgroup=f"0::{scope}")
+        return scope
 
     def fake_proc(self, pid, comm, argv, fds=(), uid=0, starttime=1234, exe=None, fdinfo=None, cgroup=None):
         d = self.proc / str(pid)
@@ -1539,7 +1544,7 @@ class AmdHelperTests(unittest.TestCase):
         # the instance's own container processes hold /dev/kfd and the render node: attributed by
         # their container cgroup, they are not external holders
         self.fake_proc(800, "llama-server-guard", ["llama-server", "-m", "/hf/x.gguf"], uid=961,
-                       fds=[str(self.kfd), str(self.render)], cgroup=f"0::/system.slice/{own_scope}")
+                       fds=[str(self.kfd), str(self.render)], cgroup=f"0::{own_scope}")
         # the desktop's display client restarts during the run: still admitted in workstation mode
         self.fake_proc(7001, "Hyprland", ["/usr/sbin/Hyprland"], uid=1000, fds=[str(self.render)])
         self.assertIsNone(run_watch(max_ticks=4))
@@ -1603,6 +1608,125 @@ class AmdHelperTests(unittest.TestCase):
         def unbound_kfd(s):
             self.fake_proc(603, "python3", ["python3", "other.py"], uid=1000, fds=[str(self.kfd)])
         expect(f"the GPU device is held by: python3 pid 603 ({self.kfd})", sleep=unbound_kfd)
+
+
+    def test_watch_attributes_holders_only_by_the_exact_container_cgroup_path(self):
+        # the container's cgroup is the full host path taken from its init process in /proc; a
+        # same-named scope elsewhere (a delegated user scope, a prefixed or suffixed name) is not
+        # the container and its holder is refused in every mode
+        spec_json = spec.load(amd_gpu_spec()).to_json()
+        reg = self.run / "instances"
+        reg.mkdir(parents=True, exist_ok=True)
+        entry = reg / "qwen38-27b.json"
+        tok = "e" * 32
+        report = self.run / f"qwen38-27b.{tok[:8]}.watch.json"
+        ready = self.run / "qwen38-27b.watch-ready"
+        cid = "cd" * 32
+        own = self.fake_container("qwen38-27b", cid)
+        self.assertEqual(own, f"/system.slice/docker-{cid}.scope")
+        # the instance's own processes: one at the scope root, one in a cgroup below it
+        self.fake_proc(800, "llama-server-guard", ["llama-server", "-m", "/hf/x.gguf"], uid=961,
+                       fds=[str(self.kfd), str(self.render)], cgroup=f"0::{own}")
+        self.fake_proc(801, "llama-server", ["llama-server"], uid=961, fds=[str(self.kfd)],
+                       cgroup=f"0::{own}/sub")
+        self.fake_proc(7001, "Hyprland", ["/usr/sbin/Hyprland"], uid=1000, starttime=1234, fds=[str(self.render)])
+        desktop = {"kind": "desktop", "pid": 7001, "starttime": 1234, "uid": 1000, "exe": "/usr/sbin/Hyprland"}
+
+        def run_watch(**over):
+            self.calls.clear()
+            if report.exists():
+                report.unlink()
+            entry.write_text(spec_json)
+            (self.run / "qwen38-27b.watch-token").write_text(tok)
+            (self.run / "qwen38-27b.watch-cap").write_text("64")
+            t = {"v": 1000}
+            kw = dict(token=tok, run_dir=self.run, handoff_path=self.handoff,
+                      hostname="raytone-gmktec-evox3", platform_probe=lambda: self.plat, systemctl=self.calls.append,
+                      now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
+                      handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                      instance_usage=lambda plat, proc_root, allowed: self.instance_used,
+                      proc_root=self.proc, kfd_node=self.kfd, containers_root=self.containers,
+                      lock_path=self.lock, max_ticks=8)
+            kw.update(over)
+            return helper.watch("qwen38-27b", **kw)
+
+        def expect(reason, **over):
+            self.calls.clear()
+            if ready.exists():
+                ready.unlink()
+            got = run_watch(**over)
+            self.assertEqual(got, reason)
+            self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+
+        permits = {"workstation": lambda: self.write_handoff4(),
+                   "shared-probe": lambda: self.write_handoff4(mode="shared-probe", external_identities=[desktop]),
+                   "exclusive": lambda: self.write_handoff4(mode="exclusive")}
+        spoofs = (("delegated user scope", f"0::/user.slice/user-1000.slice/user@1000.service/app.slice/docker-{cid}.scope"),
+                  ("prefixed name", f"0::/system.slice/xdocker-{cid}.scope"),
+                  ("suffixed name", f"0::/system.slice/docker-{cid}.scope.evil"),
+                  ("parent of the scope", "0::/system.slice"))
+        for mode, make in permits.items():
+            with self.subTest(mode):
+                if mode == "exclusive":
+                    shutil.rmtree(self.proc / "7001")            # exclusive admits no desktop render holder
+                make()
+                self.assertIsNone(run_watch(max_ticks=4))        # own holders admitted, nothing stopped
+                self.assertEqual(self.calls, [])
+                self.assertEqual(ready.read_text(), tok)
+                for name, cgroup in spoofs:
+                    with self.subTest(mode=mode, spoof=name):
+                        make()
+                        def add_spoof(s, cgroup=cgroup):
+                            self.fake_proc(610, "python3", ["python3", "train.py"], uid=1000, fds=[str(self.kfd)],
+                                           cgroup=cgroup)
+                        expect(f"the GPU device is held by: python3 pid 610 ({self.kfd})", sleep=add_spoof)
+                        shutil.rmtree(self.proc / "610")
+        # a container whose recorded init process is not in its own Docker scope is refused
+        self.write_handoff4()
+        self.fake_proc(7001, "Hyprland", ["/usr/sbin/Hyprland"], uid=1000, starttime=1234, fds=[str(self.render)])
+        cfg = self.containers / cid / "config.v2.json"
+        cfg.write_text(json.dumps({"ID": cid, "Name": "/raytone-qwen38-27b",
+                                   "State": {"Running": True, "Pid": 7001}}))   # pid reused elsewhere
+        got = run_watch()
+        self.assertTrue(got and got.startswith("the container process 7001 is not in its Docker scope"), got)
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+        # a container that is not running gets no exemption: its old holders count as external
+        self.fake_container("qwen38-27b", cid, running=False)
+        self.calls.clear()
+        got = run_watch()
+        self.assertTrue(got and got.startswith("the GPU device is held by:")
+                        and "pid 800" in got and "pid 801" in got, got)
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
+
+    def test_docker_layout_comes_from_the_trusted_daemon_config_and_refuses_unusable_ones(self):
+        def stat_root():
+            return root_fstat()
+        cfg = self.docker_config
+        # no daemon.json: Docker's defaults
+        self.assertEqual(helper._docker_containers_dir(cfg, opener=os.open, fstat=stat_root()),
+                         pathlib.Path("/var/lib/docker/containers"))
+        # a custom data-root is honoured
+        cfg.write_text(json.dumps({"data-root": "/srv/docker", "log-driver": "json-file"}))
+        self.assertEqual(helper._docker_containers_dir(cfg, opener=os.open, fstat=stat_root()),
+                         pathlib.Path("/srv/docker/containers"))
+        # a daemon.json that is not a root-owned JSON object is refused, not defaulted past
+        for name, text in (("not json", "{oops"), ("not an object", "[1, 2]"), ("bad data-root", json.dumps(
+                {"data-root": "relative/path"})), ("dotdot data-root", json.dumps({"data-root": "/srv/../x"})),
+                ("numeric data-root", json.dumps({"data-root": 7}))):
+            with self.subTest(name):
+                cfg.write_text(text)
+                with self.assertRaisesRegex(helper.HelperError, "cannot locate Docker's container state"):
+                    helper._docker_containers_dir(cfg, opener=os.open, fstat=stat_root())
+        cfg.write_text(json.dumps({"data-root": "/srv/docker"}))
+        with self.assertRaisesRegex(helper.HelperError, "not a root-owned JSON object"):
+            helper._docker_containers_dir(cfg, opener=os.open)        # real stat: owned by the test user
+        # an unusable layout refuses the start before anything is stopped or started
+        self.write_handoff4()
+        cfg.write_text("{oops")
+        with self.assertRaisesRegex(helper.HelperError, "cannot locate Docker's container state"):
+            self.start(amd_gpu_spec(), docker_config=cfg)
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.run / "instances").exists())
 
     def test_instance_gpu_usage_attributes_clients_and_refuses_ambiguity(self):
         def fdinfo(cid, gtt, pdev="0000:66:00.0"):
