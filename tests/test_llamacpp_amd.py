@@ -53,7 +53,8 @@ class AmdLlamaCppDockerfileTests(unittest.TestCase):
         self.assertNotEqual(COMMIT, SPARK_COMMIT)
         # the comment records the upstream model commit that added Qwen4's pre-tokenizer
         self.assertIn("74e7f44650", self.text)
-        # the architectures b13793 adds beyond Spark's b11221 (and v1.2.0's missing nemochonk)
+        # the architectures b13793 adds beyond Spark's b11221 (and v1.2.0's missing nemochonk);
+        # the Dockerfile comment records the read-only check of a built image's strings
         for arch, reason in (("gemma-embedding2", "EmbeddingGemma-2"), ("muse-glimmer", "Muse-Glimmer 1.5"),
                              ("nemochonk", "NemoChonk"), ("#35028", "llama.cpp PR")):
             self.assertIn(arch, self.text, reason)

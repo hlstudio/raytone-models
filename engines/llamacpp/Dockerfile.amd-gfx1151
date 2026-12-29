@@ -37,12 +37,16 @@ RUN set -eu; \
     fi; \
     apt-get update && apt-get install -y --no-install-recommends curl ca-certificates cmake build-essential \
  && rm -rf /var/lib/apt/lists/*
-# the pinned v1.2.0 commit, unpacked into /src and checked against its tarball digest
+# the pinned b13793 commit, unpacked into /src and checked against its tarball digest
 RUN set -eu; \
     curl -fsSL "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/$LLAMA_CPP_COMMIT" -o /tmp/llama.cpp.tar.gz; \
     echo "$LLAMA_CPP_TARBALL_SHA256  /tmp/llama.cpp.tar.gz" | sha256sum -c -; \
     mkdir -p /src && tar xzf /tmp/llama.cpp.tar.gz -C /src --strip-components=1; \
     rm -f /tmp/llama.cpp.tar.gz
+# how to confirm a built image carries the architectures the recipes need (read-only, no GPU):
+#   docker run --rm --entrypoint python3 raytone/llamacpp-amd-gfx1151:<id> -c "d=open('/usr/local/bin/llama-server','rb').read(); print({s.decode(): d.count(s) for s in (b'qwen4exp', b'gemma-embedding2', b'muse-glimmer', b'nemochonk')})"
+#   raytone/llamacpp-amd-gfx1151@sha256:83073db3...: 110 / 1 / 4 / 54; llama-server --version reports
+#   version: 1.2.0-dev (build 13793, commit e7cf044795a45a80a7882f2399a462ab7135e521)
 # the tarball has no .git, so the build info llama-server reports is passed in (b13793);
 # the prebuilt Web UI is not embedded: the server is used through its API
 RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
