@@ -2034,19 +2034,24 @@ class AmdHelperTests(unittest.TestCase):
         self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc / "missing"))
         # a readlink ENOENT whose link still exists is a race (the descriptor number reused
         # meanwhile, as seen with gVisor sentries here): it is read again, never taken as an
-        # unattributable client, so the attributed usage stays the engine's client
+        # unattributable client.  A client of its own (id 46, 200 MiB) shows the skip: a masked
+        # read would lose that client from the total instead of counting it
+        self.fake_proc(803, "llama-server", ["llama-server"], fds=["/dev/dri/renderD128"],
+                       fdinfo={"3": fdinfo(46, 204800)})
+        expected = (614400 + 204800) * 1024
+        self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed), expected)
         real_readlink = os.readlink
         calls = []
 
         def raced(fd):
             calls.append(str(fd))
-            if str(fd) == str(self.proc / "801" / "fd" / "3") and calls.count(str(fd)) == 1:
+            if str(fd) == str(self.proc / "803" / "fd" / "3") and calls.count(str(fd)) == 1:
                 raise FileNotFoundError(fd)
             return real_readlink(fd)
         with patch.object(helper.os, "readlink", side_effect=raced):
-            self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed),
-                             614400 * 1024)
-        self.assertEqual(calls.count(str(self.proc / "801" / "fd" / "3")), 2)
+            self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed), expected)
+        self.assertEqual(calls.count(str(self.proc / "803" / "fd" / "3")), 2)
+        shutil.rmtree(self.proc / "803")
         # the allowed pid changed identity: unattributable, never zero (last, so it masks nothing)
         self.fake_proc(23352, "strata", ["/opt/strata/bin/strata"], uid=0, fds=["/dev/dri/renderD128"],
                        fdinfo={"3": fdinfo(41, 33554432)})
