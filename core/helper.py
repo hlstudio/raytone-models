@@ -132,7 +132,14 @@ def _check_image(s, local_images, *, platform=None, inspect=None, entries=None):
 
 
 HANDOFF_SCHEMA = 2
+HANDOFF_SCHEMA_3 = 3
+HANDOFF_SCHEMAS = (HANDOFF_SCHEMA, HANDOFF_SCHEMA_3)
 HANDOFF_MODES = ("shared-probe", "exclusive")
+# Schema 3 binds the engine: a profile is admitted only for these engines (capability whitelist)
+# and the fields follow the engine's capability.  llamacpp keeps the schema 2 rules (a root-level
+# GGUF model_file and a positive max_tokens the in-image guard enforces); comfyui has neither a
+# model file nor a token-capped server, so both fields must be null and it takes no arguments.
+PROFILE_ENGINES = ("llamacpp", "comfyui")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -149,17 +156,21 @@ class ExternalIdentity:
 
 @dataclasses.dataclass(frozen=True)
 class HandoffProfile:
-    """What a GPU permit covers: one image, one model snapshot (and GGUF file), the arguments
-    with their upper bounds, the memory cap, the generation cap of the server (--n-predict) and
-    the runtime budgets the root supervisor enforces: GTT increment over the pre-start reading,
-    GTT free floor, host MemAvailable floor and the hard deadline from start.  An instance is
-    admitted only when it is the same image and snapshot and its arguments are no looser."""
+    """What a GPU permit covers: one engine on one image, one model snapshot (and, for llamacpp,
+    its GGUF file), the arguments with their upper bounds, the memory cap, the generation cap of
+    the server (--n-predict; llama.cpp only) and the runtime budgets the root supervisor enforces:
+    GTT increment over the pre-start reading, GTT free floor, host MemAvailable floor and the hard
+    deadline from start.  An instance is admitted only when it is the same engine (schema 3),
+    image and snapshot and its arguments are no looser.  engine is None in a schema 2 record
+    (the original llamacpp-only rules); a schema 3 record names its engine, and a comfyui profile
+    has model_file None and max_tokens None (no model file arg, no token cap to enforce)."""
+    engine: str                 # None in schema 2; a PROFILE_ENGINES member in schema 3
     image: str
     snapshot: str
-    model_file: str
+    model_file: str             # a root-level GGUF file name; None for comfyui
     args: tuple                 # ((name, value), ...) sorted
     memory_gib: int
-    max_tokens: int
+    max_tokens: int             # the guard's --n-predict; None for comfyui
     gpu_budget_gib: int
     gtt_free_floor_gib: int
     mem_free_floor_gib: int
@@ -180,9 +191,17 @@ class Handoff:
     external_identities: tuple  # ExternalIdentity, shared-probe only
 
 
-def _handoff_profile(raw):
+def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
     if not isinstance(raw, dict):
         return None
+    if schema not in HANDOFF_SCHEMAS:
+        return None
+    if schema == HANDOFF_SCHEMA:
+        if "engine" in raw:
+            return None             # a profile naming an engine is schema 3, never read as schema 2
+        engine = None
+    else:
+        engine = raw.get("engine")
     image, snapshot, model_file = raw.get("image"), raw.get("snapshot"), raw.get("model_file")
     args, memory_gib, max_tokens = raw.get("args"), raw.get("memory_gib"), raw.get("max_tokens")
     budget, gtt_floor = raw.get("gpu_budget_gib"), raw.get("gtt_free_floor_gib")
@@ -190,8 +209,8 @@ def _handoff_profile(raw):
     for v in (image, snapshot):
         if not (isinstance(v, str) and v.strip()):
             return None
-    if not (isinstance(model_file, str) and model_file and "/" not in model_file and model_file not in (".", "..")):
-        return None
+    if schema == HANDOFF_SCHEMA_3 and engine not in PROFILE_ENGINES:
+        return None                 # schema 3 profiles name their engine; unknown engines refused
     if not isinstance(args, dict):
         return None
     for k, v in args.items():
@@ -202,16 +221,28 @@ def _handoff_profile(raw):
         if isinstance(v, int) and not isinstance(v, bool):
             continue
         return None
-    for v in (memory_gib, max_tokens):
-        if not (isinstance(v, int) and not isinstance(v, bool) and v > 0):
+    if schema == HANDOFF_SCHEMA_3 and engine == "comfyui":
+        # comfyui has no model-file argument and no token-capped server: both fields are null
+        # and a comfyui profile carries no arguments (the instance must therefore run with none)
+        if model_file is not None or max_tokens is not None or args:
             return None
+    else:
+        # schema 2 (llamacpp only) and schema 3 llamacpp: one root-level GGUF name, a positive
+        # generation cap the in-image guard enforces
+        if not (isinstance(model_file, str) and model_file and "/" not in model_file
+                and model_file not in (".", "..")):
+            return None
+        if not (isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0):
+            return None
+    if not (isinstance(memory_gib, int) and not isinstance(memory_gib, bool) and memory_gib > 0):
+        return None
     for v in (budget, deadline):
         if not (isinstance(v, int) and not isinstance(v, bool) and v > 0):
             return None
     for v in (gtt_floor, mem_floor):
         if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
             return None
-    return HandoffProfile(image, snapshot, model_file, tuple(sorted(args.items())), memory_gib, max_tokens,
+    return HandoffProfile(engine, image, snapshot, model_file, tuple(sorted(args.items())), memory_gib, max_tokens,
                           budget, gtt_floor, mem_floor, deadline)
 
 
@@ -232,13 +263,16 @@ def _handoff_identity(raw):
 
 
 def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
-    """The GPU permit: a root-owned JSON record (schema 2) naming this host, its PCI function, who
-    confirmed the permit and until when (epoch seconds), the decision it rests on, the one
-    profile it covers (image, model snapshot, file, argument bounds, memory and token caps) and,
-    for mode "shared-probe", the external Strata processes it allows to keep the GPU.  Anything
-    else means no permit."""
+    """The GPU permit: a root-owned JSON record (schema 2, or schema 3 which also names the
+    engine its profile covers) naming this host, its PCI function, who confirmed the permit and
+    until when (epoch seconds), the decision it rests on, the one profile it covers (image, model
+    snapshot, engine-specific file/token fields, argument bounds, memory cap) and, for mode
+    "shared-probe", the external Strata processes it allows to keep the GPU.  Schema 2 keeps its
+    original llamacpp-only meaning; a schema 3 profile names its engine and may only bind engines
+    of PROFILE_ENGINES.  Anything else means no permit."""
     data = platform_mod.read_root_json(path, opener=opener, fstat=fstat)
-    if not data or data.get("schema") != HANDOFF_SCHEMA or isinstance(data.get("schema"), bool):
+    schema = data.get("schema") if isinstance(data, dict) else None
+    if not data or isinstance(schema, bool) or schema not in HANDOFF_SCHEMAS:
         return None
     mode, host, bdf = data.get("mode"), data.get("host"), data.get("pci_bdf")
     by, ref, pid = data.get("confirmed_by"), data.get("decision_ref"), data.get("profile_id")
@@ -249,7 +283,7 @@ def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
         return None
     if not (isinstance(expires, int) and not isinstance(expires, bool)):
         return None
-    profile = _handoff_profile(data.get("profile"))
+    profile = _handoff_profile(data.get("profile"), schema)
     if profile is None:
         return None
     raw_ids = data.get("external_identities", [])
@@ -267,7 +301,7 @@ def load_handoff(path=HANDOFF_PATH, *, opener=os.open, fstat=os.fstat):
         return None
     if mode == "shared-probe" and not identities:
         return None
-    return Handoff(HANDOFF_SCHEMA, mode, host, bdf, by.strip(), ref.strip(), expires, pid.strip(), profile,
+    return Handoff(schema, mode, host, bdf, by.strip(), ref.strip(), expires, pid.strip(), profile,
                    tuple(identities))
 
 
@@ -471,18 +505,32 @@ def _proc_identity_now(pid_dir):
 
 
 def _check_profile(handoff, s):
-    """The instance must be the profile the permit names, or stricter: same image, same model
-    snapshot and file, the same argument names with values no greater than the permit's (a
-    numeric bound is an upper limit; flags and choices must be equal), no instance env, and a
-    memory cap no larger than the permit's (no cap is not stricter)."""
+    """The instance must be the profile the permit names, or stricter: same engine (schema 3),
+    same image, same model snapshot and (for llamacpp) model file, the same argument names with
+    values no greater than the permit's (a numeric bound is an upper limit; flags and choices
+    must be equal), no instance env, and a memory cap no larger than the permit's (no cap is not
+    stricter).  A profile naming an engine is admitted only for that engine, on an image the
+    engine's spec allows; a llamacpp profile binds its root-level GGUF file name and generation
+    cap, a comfyui profile has no model-file and no token cap (the instance must therefore carry
+    neither a model-file argument nor arguments at all, since the profile carries none)."""
     p = handoff.profile
+    if p.engine is not None:
+        if p.engine != s.engine:
+            raise HelperError(f"the GPU permit {handoff.profile_id} is for engine {p.engine}, not {s.engine}")
+        base = p.image.split("@", 1)[0]
+        allowed_images = spec_mod.ENGINES.get(p.engine, {}).get("images", ())
+        if not spec_mod._image_allowed(base, allowed_images):
+            raise HelperError(f"the GPU permit {handoff.profile_id} names image {base}, not an image of {p.engine}")
     if p.image != s.image:
         raise HelperError(f"the GPU permit {handoff.profile_id} is for image {p.image}, not {s.image}")
     if p.snapshot != s.model:
         raise HelperError(f"the GPU permit {handoff.profile_id} is for snapshot {p.snapshot}, not {s.model}")
-    if s.args.get("model-file") != p.model_file:
-        raise HelperError(f"the GPU permit {handoff.profile_id} is for model file {p.model_file!r}, "
-                          f"not {s.args.get('model-file')!r}")
+    if p.engine is None or p.engine == "llamacpp":
+        if s.args.get("model-file") != p.model_file:
+            raise HelperError(f"the GPU permit {handoff.profile_id} is for model file {p.model_file!r}, "
+                              f"not {s.args.get('model-file')!r}")
+    elif "model-file" in s.args:
+        raise HelperError(f"the GPU permit {handoff.profile_id} (engine {p.engine}) takes no model-file")
     allowed = dict(p.args)
     extra = sorted(set(s.args) - set(allowed) - {"model-file"})
     if extra:
@@ -516,10 +564,11 @@ def _check_gpu_permit(platform, spec, *, handoff_path=HANDOFF_PATH, hostname=Non
     host = socket.gethostname() if hostname is None else hostname
     now = time.time() if now is None else now
     if handoff is None:
-        raise HelperError(f"no valid GPU permit record at {handoff_path} (root-owned JSON, schema {HANDOFF_SCHEMA}: "
+        raise HelperError(f"no valid GPU permit record at {handoff_path} (root-owned JSON, schema "
+                          f"{' or '.join(str(x) for x in HANDOFF_SCHEMAS)}: "
                           "mode shared-probe|exclusive, host, pci_bdf, confirmed_by, decision_ref, expires, "
                           "profile_id, profile{image, snapshot, model_file, args, memory_gib, max_tokens, "
-                          "gpu_budget_gib, gtt_free_floor_gib, mem_free_floor_gib, deadline_s}, "
+                          "gpu_budget_gib, gtt_free_floor_gib, mem_free_floor_gib, deadline_s[, engine]}, "
                           "external_identities)")
     if handoff.host != host:
         raise HelperError(f"GPU permit record is for {handoff.host}, not {host}")
@@ -796,7 +845,10 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
                 except HelperError as e:
                     reason = str(e)
                 else:
-                    if cap is None or str(handoff.profile.max_tokens) != cap:
+                    # a profile with a token cap (llamacpp) must still be the cap the running
+                    # guard enforces; a comfyui profile has none (max_tokens is null)
+                    if handoff.profile.max_tokens is not None and (
+                            cap is None or str(handoff.profile.max_tokens) != cap):
                         # the guard in the running engine enforces the cap it was started with
                         reason = ("the GPU permit changed the generation cap; the running engine enforces "
                                   f"the cap it was started with ({cap})")
@@ -1185,7 +1237,12 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             # seen by the supervisor (a CPU generation has no guard and no cap)
             _write(token_path, token)
             if amd_gpu:
-                _write(cap_path, str(handoff.profile.max_tokens))
+                # llamacpp records the cap its guard enforces; a comfyui permit has no token cap,
+                # and any cap left by an earlier generation of this id is removed here
+                if handoff.profile.max_tokens is None:
+                    cap_path.unlink(missing_ok=True)
+                else:
+                    _write(cap_path, str(handoff.profile.max_tokens))
             else:
                 cap_path.unlink(missing_ok=True)
                 _units_path(run_dir, s.id).unlink(missing_ok=True)

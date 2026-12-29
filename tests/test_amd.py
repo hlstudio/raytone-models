@@ -18,11 +18,12 @@ from unittest.mock import patch
 from core import cli, delivery, engines, helper, live, platform as platform_mod, recipes, spec
 from core import ollama as ollama_mod
 from tests.test_recipes import recipe as recipe_data
-from tests.test_spec import DIGEST, GGUF, SNAPSHOT, good, llamacpp
+from tests.test_spec import DIGEST, GGUF, H3, SNAPSHOT, good, llamacpp
 from tests.test_store import SHA, put
 
 AMD_IMG = f"raytone/llamacpp-amd-gfx1151@{DIGEST}"
 CPU_IMG = f"raytone/scene-cpu-amd64@{DIGEST}"
+COMFY_IMG = f"raytone/comfyui-amd-gfx1151@{DIGEST}"
 
 
 def amd_platform(render_node="/dev/dri/renderD128", **over):
@@ -39,6 +40,13 @@ def amd_gpu_spec(**over):
 def amd_cpu_spec(**over):
     return good(id="kokoro-82m", engine="kokoro", image=CPU_IMG, served_name="kokoro-82m", args={}, env={},
                 model=SNAPSHOT, port=18010, **over)
+
+
+def amd_comfy_spec(**over):
+    d = {"id": "pi-h3", "engine": "comfyui", "image": COMFY_IMG, "model": H3, "served_name": "pi-h3",
+         "port": 18010, "args": {}, "env": {}, "memory_gib": 50}
+    d.update(over)
+    return good(**d)
 
 
 def root_lstat(is_dir=False, mode=0o644, uid=0, link=False):
@@ -198,13 +206,16 @@ class AmdHelperTests(unittest.TestCase):
         self.store, self.run, self.cache = t / "hf", t / "run", t / "cache"
         (self.store / "hub" / GGUF).mkdir(parents=True)
         (self.store / "hub" / SNAPSHOT).mkdir(parents=True)
+        (self.store / "hub" / H3).mkdir(parents=True)
         self.kfd = t / "kfd"; self.kfd.write_text(""); os.chmod(self.kfd, 0o666)
         self.render = t / "renderD128"; self.render.write_text(""); os.chmod(self.render, 0o666)
         self.plat = amd_platform(self.render)
-        self.images = {"raytone/llamacpp-amd-gfx1151": AMD_IMG, "raytone/scene-cpu-amd64": CPU_IMG}
+        self.images = {"raytone/llamacpp-amd-gfx1151": AMD_IMG, "raytone/scene-cpu-amd64": CPU_IMG,
+                       "raytone/comfyui-amd-gfx1151": COMFY_IMG}
         self.entries = {
             "raytone/llamacpp-amd-gfx1151": {"image": AMD_IMG, "platform": "amd-gfx1151", "cpu_arch": "x86_64"},
             "raytone/scene-cpu-amd64": {"image": CPU_IMG, "platform": "amd-gfx1151", "cpu_arch": "amd64"},
+            "raytone/comfyui-amd-gfx1151": {"image": COMFY_IMG, "platform": "amd-gfx1151", "cpu_arch": "x86_64"},
         }
         self.calls = []
         self.chowned = []
@@ -278,6 +289,23 @@ class AmdHelperTests(unittest.TestCase):
                   "profile_id": "qwen3-probe",
                   "profile": {"image": AMD_IMG, "snapshot": GGUF, "model_file": "Qwen3-0.6B-Q4_K_M.gguf",
                               "args": dict(self.PERMIT_ARGS), "memory_gib": 64, "max_tokens": 64,
+                              **self.BUDGET},
+                  "external_identities": []}
+        for k, v in over.items():
+            if k == "profile":
+                permit["profile"] = {**permit["profile"], **v}
+            else:
+                permit[k] = v
+        self.handoff.write_text(json.dumps(permit))
+
+    def write_handoff3(self, **over):
+        """A schema 3 permit: it names the engine, and the comfyui shape is the default here."""
+        permit = {"schema": 3, "mode": "exclusive",
+                  "host": "raytone-gmktec-evox3", "pci_bdf": "0000:66:00.0", "confirmed_by": "levin",
+                  "decision_ref": "C:/TEMP/reviews/rm_amd_decision4.txt", "expires": 2000,
+                  "profile_id": "pi-h3",
+                  "profile": {"engine": "comfyui", "image": COMFY_IMG, "snapshot": H3, "model_file": None,
+                              "args": {}, "memory_gib": 50, "max_tokens": None,
                               **self.BUDGET},
                   "external_identities": []}
         for k, v in over.items():
@@ -882,6 +910,173 @@ class AmdHelperTests(unittest.TestCase):
                 d.update(over)
                 with self.assertRaisesRegex(helper.HelperError, regex):
                     self.start(d)
+
+    def test_schema3_comfyui_profile_admits_only_the_pinned_comfyui_instance(self):
+        # a token cap left by an earlier llamacpp generation of the same id is cleared on start
+        self.run.mkdir(parents=True, exist_ok=True)
+        (self.run / "pi-h3.watch-cap").write_text("64")
+        self.write_handoff3()
+        self.start(amd_comfy_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@pi-h3.service"])
+        self.assertFalse((self.run / "pi-h3.watch-cap").exists())
+        self.assertTrue((self.run / "pi-h3.watch-token").exists())
+        self.assertEqual(self.watchers[-1][0], "pi-h3")
+        argv = helper.run_argv("pi-h3", **self.paths)
+        self.assertIn("--device=/dev/kfd", argv)
+        self.assertIn(f"--device={self.render}", argv)
+        self.assertEqual(argv[-5:], ["raytone-comfyui", "--models", "/hf/hub/" + H3, "--port", "8000"])
+        self.assertNotIn("--n-predict", argv)
+        helper._RUN_LOCK_FDS.pop().close()      # the ExecStart run lock ended (nobody exec'd docker)
+        self.assertTrue(helper.stop("pi-h3", **self.paths))
+        self.assertFalse((self.run / "instances" / "pi-h3.json").exists())
+        # the same permit does not admit looser or different instances
+        for name, spec_over, regex in (
+                ("args", dict(args={"gpu-only": True}), r"args outside the GPU permit pi-h3: gpu-only"),
+                ("memory", dict(memory_gib=51), r"memory_gib 51 is outside the GPU permit pi-h3 \(max 50\)"),
+                ("snapshot", dict(model=SNAPSHOT), r"for snapshot " + H3),
+                ("engine", dict(id="qwen38-27b", engine="llamacpp", image=AMD_IMG, model=GGUF,
+                                served_name="qwen3.8-27b", args={"model-file": "Qwen3-0.6B-Q4_K_M.gguf",
+                                                                 **self.PERMIT_ARGS}, memory_gib=64),
+                 r"is for engine comfyui, not llamacpp")):
+            with self.subTest(name):
+                before = list(self.calls)
+                with self.assertRaisesRegex(helper.HelperError, regex):
+                    self.start(amd_comfy_spec(**spec_over))
+                self.assertEqual(self.calls, before)
+        # a comfyui instance carrying a model-file (not reachable through spec.load) is refused
+        handoff = helper.load_handoff(self.handoff, fstat=root_fstat())
+        with self.assertRaisesRegex(helper.HelperError, r"\(engine comfyui\) takes no model-file"):
+            helper._check_profile(handoff, dataclasses.replace(spec.load(amd_comfy_spec()),
+                                                               args={"model-file": "x.gguf"}))
+
+    def test_schema3_profile_rules_are_engine_specific_and_schema2_is_unchanged(self):
+        self.write_handoff3()
+        base = json.loads(self.handoff.read_text())
+
+        def write(profile=None, **over):
+            d = json.loads(json.dumps(base))
+            if profile is not None:
+                d["profile"] = profile
+            d.update(over)
+            self.handoff.write_text(json.dumps(d))
+
+        # good llama.cpp profile under schema 3: needs model_file + positive max_tokens, and
+        # keeps the old schema 2 meaning (a schema 2 record naming an engine is not a permit)
+        llamacpp_profile = {"engine": "llamacpp", "image": AMD_IMG, "snapshot": GGUF,
+                            "model_file": "Qwen3-0.6B-Q4_K_M.gguf", "args": dict(self.PERMIT_ARGS),
+                            "memory_gib": 64, "max_tokens": 64, **self.BUDGET}
+        write(llamacpp_profile, profile_id="qwen3-probe", schema=2)
+        with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
+            self.start(amd_gpu_spec())
+        # bad schema 3 shapes: unknown/missing engine, null model_file or max_tokens for llamacpp,
+        # booleans or zero max_tokens, non-null fields or arguments for comfyui
+        comfy = dict(base["profile"])
+        for name, prof in (
+                ("unknown engine", {**comfy, "engine": "sglang"}),
+                ("no engine", {k: v for k, v in comfy.items() if k != "engine"}),
+                ("comfy model_file", {**comfy, "model_file": "x.gguf"}),
+                ("comfy max_tokens", {**comfy, "max_tokens": 64}),
+                ("comfy args", {**comfy, "args": {"gpu-only": True}}),
+                ("llamacpp null file", {**llamacpp_profile, "model_file": None}),
+                ("llamacpp null cap", {**llamacpp_profile, "max_tokens": None}),
+                ("llamacpp bool cap", {**llamacpp_profile, "max_tokens": True}),
+                ("llamacpp zero cap", {**llamacpp_profile, "max_tokens": 0})):
+            with self.subTest(name):
+                write(prof)
+                spec_data = amd_comfy_spec() if name.startswith("comfy") else amd_gpu_spec()
+                with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
+                    self.start(spec_data)
+        self.assertEqual(self.calls, [])
+        # the profile's engine must be the instance's engine, and its image an image of that engine
+        write(comfy)
+        handoff = helper.load_handoff(self.handoff, fstat=root_fstat())
+        with self.assertRaisesRegex(helper.HelperError, r"for engine comfyui, not llamacpp"):
+            helper._check_profile(handoff, dataclasses.replace(spec.load(amd_comfy_spec()), engine="llamacpp"))
+        write({**comfy, "image": AMD_IMG})
+        handoff = helper.load_handoff(self.handoff, fstat=root_fstat())
+        with self.assertRaisesRegex(helper.HelperError, r"names image raytone/llamacpp-amd-gfx1151, not an image of comfyui"):
+            helper._check_profile(handoff, spec.load(amd_comfy_spec()))
+
+    def test_schema3_llamacpp_profile_keeps_the_model_file_cap_and_n_predict(self):
+        self.write_handoff3(profile={"engine": "llamacpp", "image": AMD_IMG, "snapshot": GGUF,
+                                     "model_file": "Qwen3-0.6B-Q4_K_M.gguf", "args": dict(self.PERMIT_ARGS),
+                                     "memory_gib": 64, "max_tokens": 64}, profile_id="qwen3-probe")
+        self.start(amd_gpu_spec())
+        self.assertEqual((self.run / "qwen38-27b.watch-cap").read_text(), "64")
+        argv = helper.run_argv("qwen38-27b", **self.paths)
+        self.assertEqual(argv[-2:], ["--n-predict", "64"])
+        self.assertIn("llama-server-guard", argv)
+        self.assertNotIn("llama-server", argv)
+        # no token cap is not "no stricter": schema 3 llamacpp without max_tokens never loads
+        self.write_handoff3(profile={"engine": "llamacpp", "image": AMD_IMG, "snapshot": GGUF,
+                                     "model_file": "Qwen3-0.6B-Q4_K_M.gguf", "args": dict(self.PERMIT_ARGS),
+                                     "memory_gib": 64, "max_tokens": None}, profile_id="qwen3-probe")
+        with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
+            self.start(amd_gpu_spec())
+
+    def test_watch_supervisor_keeps_a_comfyui_generation_without_a_token_cap(self):
+        spec_json = spec.load(amd_comfy_spec()).to_json()
+        reg = self.run / "instances"
+        reg.mkdir(parents=True, exist_ok=True)
+        entry = reg / "pi-h3.json"
+        tok = "c" * 32
+        report = self.run / f"pi-h3.{tok[:8]}.watch.json"
+        ready = self.run / "pi-h3.watch-ready"
+        token_file = self.run / "pi-h3.watch-token"
+        cap_file = self.run / "pi-h3.watch-cap"
+
+        def run_watch(**over):
+            self.calls.clear()
+            if report.exists():
+                report.unlink()
+            entry.write_text(spec_json)
+            token_file.write_text(tok)
+            cap_file.unlink(missing_ok=True)
+            t = {"v": 1000}
+            kw = dict(token=tok, run_dir=self.run, handoff_path=self.handoff, hostname="raytone-gmktec-evox3",
+                      platform_probe=lambda: self.plat, systemctl=self.calls.append,
+                      now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
+                      handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
+                      instance_usage=lambda plat, proc_root, allowed: self.instance_used,
+                      proc_root=self.proc, lock_path=self.lock, max_ticks=8)
+            kw.update(over)
+            return helper.watch("pi-h3", **kw)
+
+        # no cap file and max_tokens null: the supervisor keeps the generation and writes ready
+        self.write_handoff3()
+        self.assertIsNone(run_watch(max_ticks=4))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(ready.read_text(), tok)
+        self.assertFalse(report.exists())
+
+        def expect(reason, **over):
+            self.calls.clear()
+            if ready.exists():
+                ready.unlink()
+            got = run_watch(**over)
+            self.assertEqual(got, reason)
+            self.assertEqual(self.calls, [["stop", "raytone-engine@pi-h3.service"]])
+            self.assertFalse(entry.exists() or token_file.exists() or ready.exists())
+            self.assertFalse(cap_file.exists())
+            self.assertEqual(json.loads(report.read_text())["stopped_reason"], reason)
+
+        # the permit expires mid-run
+        self.write_handoff3(expires=1100)
+        expect("the GPU permit expired")
+        # the permit is rewritten for another engine: the registered comfyui instance is no longer admitted
+        self.write_handoff3()
+        def rewrite_engine(s):
+            self.write_handoff3(profile={"engine": "llamacpp", "model_file": "Qwen3-0.6B-Q4_K_M.gguf",
+                                         "max_tokens": 64, "image": AMD_IMG, "snapshot": GGUF},
+                                profile_id="qwen3-probe")
+        expect("the GPU permit qwen3-probe is for engine llamacpp, not comfyui", sleep=rewrite_engine)
+        # over the attributed GPU budget
+        self.write_handoff3()
+        expect("the instance's attributed GPU usage 3221225472 B is over the 2 GiB budget",
+               instance_usage=lambda plat, proc_root, allowed: 3 * (1 << 30))
+        # the hard deadline from start
+        self.write_handoff3(expires=5000)
+        expect("the permit deadline of 300 s has passed")
 
     def test_instance_gpu_usage_attributes_clients_and_refuses_ambiguity(self):
         def fdinfo(cid, gtt, pdev="0000:66:00.0"):
