@@ -223,6 +223,8 @@ ENGINES = {
             # (the GGUF's pooling_type, llama-server's L2 default --embd-normalize 2)
             "embedding": _flag,
             "pooling": _choice("none", "mean", "cls", "last", "rank"),
+            # llama-server's --embd-normalize: -1 none, 0 max-abs, 1 taxicab, 2 L2 (default);
+            # other p-norms the server accepts are not opened here (policy: the four named modes)
             "embd-normalize": _int(-1, 2),
         },
         "env": {},

@@ -160,6 +160,8 @@ class AmdArgvTests(unittest.TestCase):
                          ["--ctx-size", "8192", "--embd-normalize", "2", "--embedding", "--n-gpu-layers", "99",
                           "--pooling", "mean"])
         base = {"model-file": "embeddinggemma-2-BF16.gguf"}
+        for norm in (-1, 0, 1, 2):
+            self.assertEqual(spec.load(amd_gpu_spec(args={**base, "embd-normalize": norm})).args["embd-normalize"], norm)
         for why, bad in (("embedding off", {"embedding": False}), ("embedding text", {"embedding": "on"}),
                          ("unknown pooling", {"pooling": "avg"}), ("normalise too large", {"embd-normalize": 3}),
                          ("normalise flag", {"embd-normalize": True}), ("normalise negative", {"embd-normalize": -2})):
