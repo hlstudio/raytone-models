@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -249,9 +250,11 @@ class AmdHelperTests(unittest.TestCase):
         self.handoff = t / "gpu-handoff.json"
         self.proc = t / "proc"; self.proc.mkdir()
         self.containers = t / "containers"; self.containers.mkdir()
-        # the supported Docker layout, faked: container state in a temp dir, scopes under system.slice
-        self.docker_layout = lambda: (self.containers, "/system.slice/docker-")
+        # the supported Docker layout and daemon API, faked: containers registered by tests,
+        # scopes under system.slice
+        self.docker_layout = lambda: ("sock", "/system.slice/docker-")
         self.docker_config = t / "daemon.json"          # absent: an unconfigured daemon
+        self.docker_containers = {}                     # cid -> {"name": instance id, "running": bool, "parent": str}
         self.lock = t / "gpu.lock"
         self.run_lock = t / "gpu-run.lock"
         self.inspect_result = platform_mod.ImageInfo(DIGEST, "linux", "amd64")
@@ -374,13 +377,24 @@ class AmdHelperTests(unittest.TestCase):
         self.write_handoff(mode="shared-probe", external_identities=[
             {"kind": "strata", "pid": pid, "starttime": 1234, "uid": 1000, "exe": exe} for pid, exe in identities])
 
-    def fake_container(self, instance_id, cid, running=True):
-        """The Docker state directory entry of an engine container raytone-<instance_id>; returns
+    def docker_get(self, path, socket_path=None):
+        """A fake Docker daemon API for the tests: container listings and inspect records from
+        self.docker_containers (cid -> name, running, cgroup parent)."""
+        if path == "/containers/json?all=1":
+            return [{"Id": cid, "Names": [f"/raytone-{c['name']}"], "State": "running" if c["running"] else "exited"}
+                    for cid, c in sorted(self.docker_containers.items())]
+        m = re.fullmatch(r"/containers/([^/]+)/json", path)
+        if m and m.group(1) in self.docker_containers:
+            c = self.docker_containers[m.group(1)]
+            return {"Id": m.group(1), "Name": f"/raytone-{c['name']}",
+                    "State": {"Running": c["running"]},
+                    "HostConfig": {"CgroupParent": c.get("parent", "")}}
+        raise AssertionError(f"unexpected Docker API call {path!r}")
+
+    def fake_container(self, instance_id, cid, running=True, parent=""):
+        """Register an engine container raytone-<instance_id> in the fake Docker daemon; returns
         the host cgroup path Docker's systemd driver gives its processes."""
-        d = self.containers / cid
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "config.v2.json").write_text(json.dumps(
-            {"ID": cid, "Name": f"/raytone-{instance_id}", "State": {"Running": running, "Pid": 805215}}))
+        self.docker_containers[cid] = {"name": instance_id, "running": running, "parent": parent}
         return f"/system.slice/docker-{cid}.scope"
 
     def fake_proc(self, pid, comm, argv, fds=(), uid=0, starttime=1234, exe=None, fdinfo=None, cgroup=None):
@@ -388,7 +402,8 @@ class AmdHelperTests(unittest.TestCase):
         shutil.rmtree(d, ignore_errors=True)
         (d / "fd").mkdir(parents=True, exist_ok=True)
         (d / "comm").write_text(comm + "\n")
-        (d / "cgroup").write_text((cgroup or "0::/user.slice/user-1000.slice/session-1.scope") + "\n")
+        text = cgroup if cgroup is not None else "0::/user.slice/user-1000.slice/session-1.scope"
+        (d / "cgroup").write_text((text + "\n") if text else "")
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
         (d / "status").write_text(f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         # /proc/<pid>/stat: fields after the comm; starttime is field 22 (index 19 after ")")
@@ -797,7 +812,7 @@ class AmdHelperTests(unittest.TestCase):
                                        handoff_fstat=root_fstat(),
                                        usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                                        instance_usage=lambda plat, proc_root, allowed: 0,
-                                       proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, lock_path=self.lock, max_ticks=2))
+                                       proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, docker_get=self.docker_get, lock_path=self.lock, max_ticks=2))
         self.assertEqual(self.calls, [])
         self.assertTrue(entry.exists())
         self.assertEqual(token_file.read_text(), second)
@@ -1344,7 +1359,7 @@ class AmdHelperTests(unittest.TestCase):
                       now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
-                      proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, lock_path=self.lock, max_ticks=8)
+                      proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, docker_get=self.docker_get, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("qwen38-27b", **kw)
 
@@ -1430,7 +1445,7 @@ class AmdHelperTests(unittest.TestCase):
                       now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
-                      proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, lock_path=self.lock, max_ticks=8)
+                      proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, docker_get=self.docker_get, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("pi-h3", **kw)
 
@@ -1525,7 +1540,7 @@ class AmdHelperTests(unittest.TestCase):
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
                       proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout,
-                      lock_path=self.lock, max_ticks=8)
+                      docker_get=self.docker_get, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("qwen38-27b", **kw)
 
@@ -1589,13 +1604,16 @@ class AmdHelperTests(unittest.TestCase):
                         got)
         self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
         shutil.rmtree(self.proc / "602")
-        # an unreadable container record fails closed as well
+        # a Docker daemon that cannot be asked fails closed as well
         self.write_handoff4()
-        bad = self.containers / cid / "config.v2.json"
-        bad.write_text("{not json")
-        expect(f"{bad} is unreadable; cannot attribute the instance's GPU processes")
-        shutil.rmtree(self.containers / cid)
-        self.fake_container("qwen38-27b", cid)
+        self.calls.clear()
+        if ready.exists():
+            ready.unlink()
+        def broken_docker_get(path, socket_path=None):
+            raise helper.HelperError("cannot query the Docker daemon at sock: connection refused")
+        got = run_watch(docker_get=broken_docker_get)
+        self.assertEqual(got, "cannot query the Docker daemon at sock: connection refused")
+        self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
         # a shared-probe permit admits the instance's own container holders plus the bound
         # identities, and stops as soon as an unbound compute-device holder appears
         desktop = {"kind": "desktop", "pid": 7001, "starttime": 1234, "uid": 1000, "exe": "/usr/sbin/Hyprland"}
@@ -1610,9 +1628,9 @@ class AmdHelperTests(unittest.TestCase):
 
 
     def test_watch_attributes_holders_only_by_the_exact_container_cgroup_path(self):
-        # the container's cgroup is the full host path taken from its init process in /proc; a
-        # same-named scope elsewhere (a delegated user scope, a prefixed or suffixed name) is not
-        # the container and its holder is refused in every mode
+        # the container's scope is derived from the Docker daemon's own container identity
+        # (/system.slice/docker-<id>.scope); a same-named cgroup elsewhere, a forged record or a
+        # malformed cgroup file is never attributed, in every permit mode
         spec_json = spec.load(amd_gpu_spec()).to_json()
         reg = self.run / "instances"
         reg.mkdir(parents=True, exist_ok=True)
@@ -1645,7 +1663,7 @@ class AmdHelperTests(unittest.TestCase):
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
                       proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout,
-                      lock_path=self.lock, max_ticks=8)
+                      docker_get=self.docker_get, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("qwen38-27b", **kw)
 
@@ -1657,18 +1675,23 @@ class AmdHelperTests(unittest.TestCase):
             self.assertEqual(got, reason)
             self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
 
+        malformed = (f"{self.proc / '610' / 'cgroup'} is not a single well-formed cgroup v2 record; "
+                     "cannot attribute the instance's GPU processes")
+        held = f"the GPU device is held by: python3 pid 610 ({self.kfd})"
+        spoofs = (("delegated user scope", f"0::/user.slice/user-1000.slice/user@1000.service/app.slice/docker-{cid}.scope", held),
+                  ("delegated non-user slice", f"0::/system.slice/delegated.service/docker-{cid}.scope", held),
+                  ("prefixed name", f"0::/system.slice/xdocker-{cid}.scope", held),
+                  ("suffixed name", f"0::/system.slice/docker-{cid}.scope.evil", held),
+                  ("parent of the scope", "0::/system.slice", held),
+                  ("dot-dot below the scope", f"0::/system.slice/docker-{cid}.scope/../other", malformed),
+                  ("control characters forging a record (CR)", f"0::/user.slice/user-1000.slice/x\r0::/system.slice/docker-{cid}.scope", malformed),
+                  ("vertical tab in the path", f"0::/user.slice/user-1000.slice/x\x0b0::/system.slice/docker-{cid}.scope", malformed),
+                  ("LF forging a second record", f"0::/user.slice/user-1000.slice/x\n0::/system.slice/docker-{cid}.scope", malformed),
+                  ("a cgroupfs-style two-record hybrid", f"12:cpuset:/x\n0::/system.slice/docker-{cid}.scope", malformed),
+                  ("trailing LF-only name", f"0::/system.slice/docker-{cid}.scope\n", malformed))
         permits = {"workstation": lambda: self.write_handoff4(),
                    "shared-probe": lambda: self.write_handoff4(mode="shared-probe", external_identities=[desktop]),
                    "exclusive": lambda: self.write_handoff4(mode="exclusive")}
-        spoofs = (("delegated user scope", f"0::/user.slice/user-1000.slice/user@1000.service/app.slice/docker-{cid}.scope"),
-                  ("delegated non-user slice", f"0::/system.slice/delegated.service/docker-{cid}.scope"),
-                  ("prefixed name", f"0::/system.slice/xdocker-{cid}.scope"),
-                  ("suffixed name", f"0::/system.slice/docker-{cid}.scope.evil"),
-                  ("parent of the scope", "0::/system.slice"),
-                  ("control characters forging a record",
-                   f"0::/user.slice/user-1000.slice/x\r0::/system.slice/docker-{cid}.scope"),
-                  ("vertical tab in the path",
-                   f"0::/user.slice/user-1000.slice/x\x0b0::/system.slice/docker-{cid}.scope"))
         for mode, make in permits.items():
             with self.subTest(mode):
                 if mode == "exclusive":
@@ -1677,23 +1700,25 @@ class AmdHelperTests(unittest.TestCase):
                 self.assertIsNone(run_watch(max_ticks=4))        # own holders admitted, nothing stopped
                 self.assertEqual(self.calls, [])
                 self.assertEqual(ready.read_text(), tok)
-                for name, cgroup in spoofs:
+                for name, cgroup, reason in spoofs:
                     with self.subTest(mode=mode, spoof=name):
                         make()
                         def add_spoof(s, cgroup=cgroup):
                             self.fake_proc(610, "python3", ["python3", "train.py"], uid=1000, fds=[str(self.kfd)],
                                            cgroup=cgroup)
-                        expect(f"the GPU device is held by: python3 pid 610 ({self.kfd})", sleep=add_spoof)
+                        expect(reason, sleep=add_spoof)
                         shutil.rmtree(self.proc / "610")
-        # the container state's Pid is not an identity anchor and is not consulted: a stale or
-        # foreign Pid in the state does not change the scope Docker assigns the container by ID ...
+        # the state's Pid is not consulted (there is none in the container list): a container
+        # listing with another container's running state does not widen this instance's scope
         self.write_handoff4()
-        cfg = self.containers / cid / "config.v2.json"
-        cfg.write_text(json.dumps({"ID": cid, "Name": "/raytone-qwen38-27b",
-                                   "State": {"Running": True, "Pid": 7001}}))
-        self.assertIsNone(run_watch(max_ticks=4))
-        self.assertEqual(self.calls, [])
-        # ... and a container that is not running gets no exemption: its old holders are external
+        other = "ef" * 32
+        self.fake_container("other", other)
+        self.fake_proc(610, "python3", ["python3", "train.py"], uid=1000, fds=[str(self.kfd)],
+                       cgroup=f"0::/system.slice/docker-{other}.scope")
+        expect(held)
+        shutil.rmtree(self.proc / "610")
+        self.docker_containers.pop(other)
+        # a container that is not running gets no exemption: its old holders are external
         self.fake_container("qwen38-27b", cid, running=False)
         self.calls.clear()
         got = run_watch()
@@ -1701,70 +1726,35 @@ class AmdHelperTests(unittest.TestCase):
                         and "pid 800" in got and "pid 801" in got, got)
         self.assertEqual(self.calls, [["stop", "raytone-engine@qwen38-27b.service"]])
 
-    def test_docker_layout_requires_systemd_driver_and_trusted_root_owned_directories(self):
-        good = {"DockerRootDir": "/var/lib/docker", "CgroupDriver": "systemd"}
-
-        def dir_stat(uid=0, mode=0o700, kind=stat.S_IFDIR):
-            return os.stat_result((kind | mode, 0, 0, 0, uid, 0, 0, 0, 0, 0))
-
-        def make_lstat(overrides=()):
-            table = {"/var/lib/docker": dir_stat(), "/var/lib/docker/containers": dir_stat(),
-                     "/srv/docker": dir_stat(), "/srv/docker/containers": dir_stat(),
-                     "/srv/docker/other": dir_stat()}
-            table.update(dict(overrides))
-
-            def lstat(path):
-                if path not in table:
-                    raise FileNotFoundError(path)
-                return table[path]
-            return lstat
-
+    def test_docker_layout_requires_systemd_driver_and_a_trusted_daemon_config(self):
         def layout(info, **kw):
             kw.setdefault("docker_info", lambda path: dict(info))
             kw.setdefault("config_path", self.docker_config)       # absent unless created below
-            kw.setdefault("lstat", make_lstat())
             return helper._docker_layout("sock", **kw)
 
-        # the supported layout: systemd cgroup driver, root-owned data root and containers dir
-        self.assertEqual(layout(good), (pathlib.Path("/var/lib/docker/containers"), "/system.slice/docker-"))
-        # the data root the daemon reports may have a trailing slash
-        self.assertEqual(layout({**good, "DockerRootDir": "/srv/docker/"})[0], pathlib.Path("/srv/docker/containers"))
+        # the supported layout: systemd cgroup driver, default cgroup parent, trusted config
+        self.assertEqual(layout({"DockerRootDir": "/var/lib/docker", "CgroupDriver": "systemd"}),
+                         ("sock", "/system.slice/docker-"))
+        self.assertEqual(layout({"DockerRootDir": "/srv/docker/", "CgroupDriver": "systemd"})[1],
+                         "/system.slice/docker-")
         # only the systemd cgroup driver is supported (cgroupfs and unknown drivers refuse)
         for driver in ("cgroupfs", None, "", "SYSTEMD"):
             with self.subTest(driver=driver):
                 with self.assertRaisesRegex(helper.HelperError, r"cgroup driver is .*only the systemd cgroup driver is supported"):
-                    layout({**good, "CgroupDriver": driver})
+                    layout({"DockerRootDir": "/var/lib/docker", "CgroupDriver": driver})
         # unusable data roots
         for root in ("relative/path", "/srv/../x", "", 7, None):
             with self.subTest(root=root):
                 with self.assertRaisesRegex(helper.HelperError, "unusable data root"):
-                    layout({**good, "DockerRootDir": root})
+                    layout({"DockerRootDir": root, "CgroupDriver": "systemd"})
         # the daemon cannot be asked: fail closed
         def broken(path):
             raise helper.HelperError(f"cannot query the Docker daemon at {path}: refused")
         with self.assertRaisesRegex(helper.HelperError, "cannot query the Docker daemon"):
-            layout(good, docker_info=broken)
-        # the data root and its containers/ directory must be root-owned, root-writable directories
-        bad = (("missing data root", {"/var/lib/docker": None}, "/var/lib/docker does not exist"),
-               ("missing containers dir", {"/var/lib/docker/containers": None}, "/var/lib/docker/containers does not exist"),
-               ("user-owned data root", {"/var/lib/docker": dir_stat(uid=1000)}, "must be root's"),
-               ("group-writable containers", {"/var/lib/docker/containers": dir_stat(mode=0o770)}, "must be root's"),
-               ("data root is a symlink", {"/var/lib/docker": dir_stat(kind=stat.S_IFLNK | 0o777)}, "not a directory"))
-        for name, over, regex in bad:
-            with self.subTest(name):
-                table = {"/var/lib/docker": dir_stat(), "/var/lib/docker/containers": dir_stat(),
-                         "/srv/docker": dir_stat(), "/srv/docker/containers": dir_stat()}
-                table.update({k: v for k, v in over.items() if v is not None})
-                missing = [k for k, v in over.items() if v is None]
-
-                def lstat(path, table=table, missing=missing):
-                    if path in missing or path not in table:
-                        raise FileNotFoundError(path)
-                    return table[path]
-                with self.assertRaisesRegex(helper.HelperError, regex):
-                    layout(good, lstat=lstat)
+            layout({}, docker_info=broken)
         # the root-owned daemon configuration is cross-checked: a cgroup-parent is not supported,
         # and a configuration that is not a trusted root-owned JSON object refuses the layout
+        good = {"DockerRootDir": "/var/lib/docker", "CgroupDriver": "systemd"}
         cfg = self.docker_config
         cfg.write_text(json.dumps({"cgroup-parent": "/custom"}))
         with self.assertRaisesRegex(helper.HelperError, "cgroup-parent '/custom'; only Docker's default cgroup parent"):
@@ -1773,9 +1763,12 @@ class AmdHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(helper.HelperError, "/daemon.json is not a root-owned JSON object"):
             layout(good, fstat=root_fstat())
         cfg.write_text(json.dumps({"data-root": "/srv/docker", "log-driver": "json-file"}))
-        self.assertEqual(layout(good, fstat=root_fstat())[0], pathlib.Path("/var/lib/docker/containers"))
+        self.assertEqual(layout(good, fstat=root_fstat())[1], "/system.slice/docker-")
         cfg.write_text(json.dumps({"cgroup-parent": ""}))
         self.assertEqual(layout(good, fstat=root_fstat())[1], "/system.slice/docker-")
+        cfg.write_text(json.dumps({"cgroup-parent": ""}))
+        with self.assertRaisesRegex(helper.HelperError, "/daemon.json is not a root-owned JSON object"):
+            layout(good)                                   # real stat: owned by the test user
         cfg.unlink()
         # an unsupported or untrusted layout refuses the start before anything is stopped or started
         self.write_handoff4()
@@ -1786,37 +1779,74 @@ class AmdHelperTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertFalse((self.run / "instances").exists())
 
-    def test_container_scope_is_derived_from_the_running_containers_id_only(self):
+    def test_container_scope_comes_from_the_docker_daemon_api(self):
         cid1, cid2 = "1a" * 32, "2b" * 32
-        root = self.containers
-        self.assertIsNone(helper._instance_cgroup_scope("qwen38-27b", containers_root=root))   # no container
-        self.assertEqual(self.fake_container("qwen38-27b", cid1),
-                         f"/system.slice/docker-{cid1}.scope")
-        self.assertEqual(helper._instance_cgroup_scope("qwen38-27b", containers_root=root),
-                         f"/system.slice/docker-{cid1}.scope".encode("ascii"))
-        # another instance's container is not this instance
-        self.assertIsNone(helper._instance_cgroup_scope("other", containers_root=root))
-        # a container that is not running is no exemption
-        self.fake_container("qwen38-27b", cid1, running=False)
-        self.assertIsNone(helper._instance_cgroup_scope("qwen38-27b", containers_root=root))
+        call = lambda iid="qwen38-27b", prefix="/system.slice/docker-": helper._instance_cgroup_scope(
+            iid, info_path="sock", docker_get=self.docker_get, scope_prefix=prefix)
+        self.assertIsNone(call())                                      # no container
         self.fake_container("qwen38-27b", cid1)
-        # two containers with the instance's name: ambiguous, refused
-        self.fake_container("qwen38-27b", cid2)
+        self.assertEqual(call(), f"/system.slice/docker-{cid1}.scope".encode("ascii"))
+        self.assertIsNone(call("other"))                               # another instance's container
+        self.fake_container("qwen38-27b", cid1, running=False)         # not running: no exemption
+        self.assertIsNone(call())
+        self.fake_container("qwen38-27b", cid1)
+        self.fake_container("qwen38-27b", cid2)                        # two with the same name: refused
         with self.assertRaisesRegex(helper.HelperError, "more than one Docker container is named raytone-qwen38-27b"):
-            helper._instance_cgroup_scope("qwen38-27b", containers_root=root)
-        shutil.rmtree(root / cid2)
-        # a record whose ID does not match its directory is refused
-        bad = json.loads((root / cid1 / "config.v2.json").read_text())
-        bad["ID"] = cid2
-        (root / cid1 / "config.v2.json").write_text(json.dumps(bad))
-        with self.assertRaisesRegex(helper.HelperError, "does not name a valid container of its own directory"):
-            helper._instance_cgroup_scope("qwen38-27b", containers_root=root)
+            call()
+        self.docker_containers.clear()
+        self.fake_container("qwen38-27b", cid1, parent="/custom")      # per-container cgroup parent: refused
+        with self.assertRaisesRegex(helper.HelperError, "container raytone-qwen38-27b uses cgroup parent '/custom'; "
+                                    "only Docker's default cgroup parent is supported"):
+            call()
+        # the daemon's answers are validated, not trusted blindly
+        self.docker_containers.clear()
+        def gets(listing):
+            def g(path, socket_path=None):
+                if path == "/containers/json?all=1":
+                    return listing
+                raise AssertionError(path)
+            return g
+        bad_listing = lambda: helper._instance_cgroup_scope("qwen38-27b", info_path="sock", docker_get=gets({}),
+                                                            scope_prefix="/system.slice/docker-")
+        with self.assertRaisesRegex(helper.HelperError, "unexpected container list"):
+            bad_listing()
+        bad_id = [{"Id": "not-a-digest", "Names": ["/raytone-qwen38-27b"], "State": "running"}]
+        with self.assertRaisesRegex(helper.HelperError, "invalid ID for container raytone-qwen38-27b"):
+            helper._instance_cgroup_scope("qwen38-27b", info_path="sock", docker_get=gets(bad_id),
+                                          scope_prefix="/system.slice/docker-")
+        bad_names = [{"Id": cid1, "Names": "/raytone-qwen38-27b", "State": "running"}]
+        with self.assertRaisesRegex(helper.HelperError, "container without names"):
+            helper._instance_cgroup_scope("qwen38-27b", info_path="sock", docker_get=gets(bad_names),
+                                          scope_prefix="/system.slice/docker-")
         # an unusable layout prefix is refused
         self.fake_container("qwen38-27b", cid1)
         for prefix in ("system.slice/docker-", "/system.slice/docker-/", "/system.slice/../docker-", 7, "", "/"):
             with self.subTest(prefix=prefix):
                 with self.assertRaisesRegex(helper.HelperError, "unusable Docker scope prefix"):
-                    helper._instance_cgroup_scope("qwen38-27b", containers_root=root, scope_prefix=prefix)
+                    call(prefix=prefix)
+
+    def test_cgroup_v2_record_parsing_is_strict(self):
+        parse = helper._parse_cgroup_v2
+        self.assertEqual(parse(b"0::/system.slice/docker-abc.scope\n"), b"/system.slice/docker-abc.scope")
+        self.assertEqual(parse(b"0::/"), b"/")
+        # a process exiting while its cgroup is read delivers nothing usable: not attributed
+        self.fake_proc(611, "python3", ["python3", "x.py"], uid=1000, cgroup="")
+        self.assertIsNone(helper._cgroup_path(self.proc, 611))
+        # anything else that is not exactly one well-formed v2 record is refused
+        for name, data in (("empty", b""), ("no trailing LF only", b"0::/a\n0::/b\n"),
+                           ("v1 hybrid", b"12:cpuset:/x\n0::/y\n"), ("v1 only", b"2:cpu,cpuacct:/x\n"),
+                           ("no hierarchy 0", b"1::/x\n"), ("controllers set", b"0:cpu:/x\n"),
+                           ("relative path", b"0::x\n"), ("dot component", b"0::/a/./b\n"),
+                           ("dot-dot component", b"0::/a/../b\n"), ("empty component", b"0::/a//b\n"),
+                           ("CR inside", b"0::/a\rb\n"), ("VT inside", b"0::/a\x0bb\n"),
+                           ("DEL inside", b"0::/a\x7fb\n"), ("blank line", b"0::/a\n\n"),
+                           ("no colon", b"0:/a\n")):
+            with self.subTest(name):
+                self.assertIsNone(parse(data), name)
+        # a live process with such a file fails the attribution closed (raises, not "external")
+        self.fake_proc(612, "python3", ["python3", "x.py"], uid=1000, cgroup="0::/a/../b")
+        with self.assertRaisesRegex(helper.HelperError, "not a single well-formed cgroup v2 record"):
+            helper._in_container_scope(self.proc, 612, b"/system.slice/docker-c.scope")
 
     def test_instance_gpu_usage_attributes_clients_and_refuses_ambiguity(self):
         def fdinfo(cid, gtt, pdev="0000:66:00.0"):
@@ -1895,7 +1925,7 @@ class AmdHelperTests(unittest.TestCase):
                       now=lambda: t["v"], sleep=lambda s: t.__setitem__("v", t["v"] + 100), poll=1.0,
                       handoff_fstat=root_fstat(), usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                       instance_usage=lambda plat, proc_root, allowed: self.instance_used,
-                      proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, lock_path=self.lock, max_ticks=8)
+                      proc_root=self.proc, kfd_node=self.kfd, docker_layout=self.docker_layout, docker_get=self.docker_get, lock_path=self.lock, max_ticks=8)
             kw.update(over)
             return helper.watch("qwen38-27b", **kw)
 
@@ -2193,7 +2223,7 @@ class AmdHelperTests(unittest.TestCase):
                                       handoff_fstat=root_fstat(),
                                       usage=lambda plat: (self.gtt_total, self.gtt_used, self.mem_avail),
                                       instance_usage=inst, proc_root=self.proc, kfd_node=self.kfd,
-                                      docker_layout=self.docker_layout, lock_path=self.lock,
+                                      docker_layout=self.docker_layout, docker_get=self.docker_get, lock_path=self.lock,
                                       max_ticks=1), None)
         self.assertEqual(seen["allowed"], [23352])
 

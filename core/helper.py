@@ -51,12 +51,15 @@ STORE_ROOT = "/var/lib/raytone-models/"
 HANDOFF_PATH = pathlib.Path("/etc/raytone-models/gpu-handoff.json")
 # Docker: the supervisor recognises the processes of its own engine container (docker run
 # --name raytone-<id>) among the /dev/kfd holders by the exact host cgroup path Docker's systemd
-# driver gives a container, /system.slice/docker-<container id>.scope.  The layout is asked of
-# the running daemon (GET /info over the root-owned Unix socket: data root and cgroup driver) and
-# cross-checked against the root-owned daemon configuration; only the default layout (rootful
-# daemon, systemd cgroup driver, default cgroup parent) is supported, and anything else refuses
-# the start before an engine is stopped.  Rootless Docker and custom cgroup parents are not
-# supported.
+# driver gives a container, /system.slice/docker-<container id>.scope.  Everything it relies on
+# comes from the running daemon over its Unix socket (the root-only control API): GET /info for
+# the cgroup driver, GET /containers/json for the container ID of raytone-<id>, and GET
+# /containers/<id>/json for that container's effective cgroup parent.  Only the default layout
+# is supported: a rootful daemon with the systemd cgroup driver and Docker's default cgroup
+# parent (no cgroup-parent in daemon.json or per container -- rootless Docker and custom cgroup
+# parents are refused).  The root-owned daemon.json, when present, must be a trusted JSON object.
+# An unsupported or untrusted layout refuses the start before an engine is stopped; the
+# supervisor cannot run under it either.
 DOCKER_SOCKET = pathlib.Path("/var/run/docker.sock")
 DOCKER_CONFIG = pathlib.Path("/etc/docker/daemon.json")
 SCOPE_PREFIX = "/system.slice/docker-"
@@ -704,49 +707,53 @@ def _check_gpu_permit(platform, spec, *, handoff_path=HANDOFF_PATH, hostname=Non
     return _select_profile(handoff, spec)
 
 
-def _docker_info(socket_path=DOCKER_SOCKET, *, timeout=15.0):
-    """The Docker daemon's own runtime facts (GET /info over its Unix socket), including the
-    data root and cgroup driver actually in use.  Raises HelperError when the daemon cannot be
-    asked: the supervisor must not guess the container layout."""
+def _docker_get(path, socket_path=DOCKER_SOCKET, *, timeout=15.0):
+    """GET `path` from the Docker daemon's Unix socket (the daemon's root-only API) and return
+    the parsed JSON.  Raises HelperError when the daemon cannot be asked or answers unusably:
+    the supervisor must not guess the container layout or identity."""
     import http.client
 
     class _UnixConnection(http.client.HTTPConnection):
         def connect(self):
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(self.timeout)
-            sock.connect(self.unix_path)
+            sock.connect(str(socket_path))
             self.sock = sock
 
     conn = _UnixConnection("localhost", timeout=timeout)
-    conn.unix_path = str(socket_path)
     try:
-        conn.request("GET", "/info")
+        conn.request("GET", path)
         resp = conn.getresponse()
-        body = resp.read()
+        body = resp.read(64 * 1024 * 1024)
         status = resp.status
     except (OSError, http.client.HTTPException) as e:
         raise HelperError(f"cannot query the Docker daemon at {socket_path}: {e}") from None
     finally:
         conn.close()
     if status != 200:
-        raise HelperError(f"the Docker daemon at {socket_path} answered /info with HTTP {status}")
+        raise HelperError(f"the Docker daemon at {socket_path} answered {path} with HTTP {status}")
     try:
-        data = json.loads(body)
+        return json.loads(body)
     except ValueError:
-        raise HelperError(f"the Docker daemon at {socket_path} returned an unreadable /info") from None
+        raise HelperError(f"the Docker daemon at {socket_path} returned an unreadable {path}") from None
+
+
+def _docker_info(socket_path=DOCKER_SOCKET, *, docker_get=_docker_get):
+    """The Docker daemon's own runtime facts (GET /info)."""
+    data = docker_get("/info", socket_path)
     if not isinstance(data, dict):
         raise HelperError(f"the Docker daemon at {socket_path} returned an unexpected /info")
     return data
 
 
 def _docker_layout(info_path=DOCKER_SOCKET, *, docker_info=_docker_info, config_path=DOCKER_CONFIG,
-                   opener=os.open, fstat=os.fstat, lstat=os.lstat):
-    """(containers_dir, scope_prefix) of the supported Docker layout.  The running daemon is
-    asked (/info): its cgroup driver must be systemd, and its data root and <data-root>/containers
-    must be root-owned directories writable by root only.  The root-owned daemon configuration,
-    when present, must be a trusted JSON object and must not name a cgroup-parent (only the
-    default parent is supported).  Any other layout raises: the start gate refuses before
-    anything is stopped, and a supervisor that cannot resolve it does not run."""
+                   opener=os.open, fstat=os.fstat):
+    """(socket path, scope prefix) of the supported Docker layout.  The running daemon is asked
+    (/info): its cgroup driver must be systemd and it must report a usable data root.  The
+    root-owned daemon configuration, when present, must be a trusted JSON object with no
+    cgroup-parent (only Docker's default parent is supported).  Per-container overrides are
+    checked on the container itself when its scope is derived.  Any other layout raises: the
+    start gate refuses before anything is stopped, and the supervisor does not run."""
     data = docker_info(info_path)
     driver = data.get("CgroupDriver")
     if driver != "systemd":
@@ -754,7 +761,6 @@ def _docker_layout(info_path=DOCKER_SOCKET, *, docker_info=_docker_info, config_
     root = data.get("DockerRootDir")
     if not (isinstance(root, str) and root.startswith("/") and ".." not in pathlib.PurePosixPath(root).parts):
         raise HelperError(f"Docker reports an unusable data root {root!r}")
-    root = root.rstrip("/") or "/"
     cfg = pathlib.Path(config_path)
     try:
         cfg.lstat()
@@ -769,24 +775,17 @@ def _docker_layout(info_path=DOCKER_SOCKET, *, docker_info=_docker_info, config_
         parent = conf.get("cgroup-parent")
         if parent not in (None, ""):
             raise HelperError(f"{cfg} sets cgroup-parent {parent!r}; only Docker's default cgroup parent is supported")
-    for path in (root, root + "/containers"):
-        try:
-            st = lstat(path)
-        except OSError:
-            raise HelperError(f"Docker layout: {path} does not exist") from None
-        if not stat.S_ISDIR(st.st_mode):
-            raise HelperError(f"Docker layout: {path} is not a directory (or is a link)")
-        if st.st_uid != 0 or st.st_mode & 0o022:
-            raise HelperError(f"Docker layout: {path} must be root's and writable by root only")
-    return pathlib.Path(root) / "containers", SCOPE_PREFIX
+    return info_path, SCOPE_PREFIX
 
 
-def _cgroup_paths(proc_root, pid):
-    """The distinct host cgroup paths of process `pid` from /proc/<pid>/cgroup, as raw bytes:
-    each record is "hierarchy:controllers:path" and records are separated by LF only -- the file
-    is read as bytes and never newline-translated, so a control character inside a cgroup name
-    cannot forge an extra record.  Returns None when the process has exited; an unreadable or
-    malformed file is an error (attribution fails closed)."""
+def _cgroup_path(proc_root, pid):
+    """The host cgroup path of process `pid` from /proc/<pid>/cgroup (cgroup v2: exactly one
+    record, "0::<path>"), as raw bytes.  The file is read as bytes and never newline-translated;
+    it must hold one well-formed v2 record whose path has no empty, "." or ".." component and no
+    control character, so a name containing LF, CR, VT or bytes that forge path components can
+    never yield a path equal to (or below) the container's scope.  Returns None when the process
+    has exited (a dying task's record is empty); an unreadable or malformed record of a live
+    process raises (attribution fails closed)."""
     path = pathlib.Path(proc_root) / str(pid) / "cgroup"
     try:
         data = path.read_bytes()
@@ -796,77 +795,95 @@ def _cgroup_paths(proc_root, pid):
         return None
     except OSError as e:
         raise HelperError(f"cannot read {path} to attribute the instance's GPU processes: {e}") from None
-    paths = set()
-    for line in data.split(b"\n"):
-        if not line:
-            continue
-        parts = line.split(b":", 2)
-        if len(parts) != 3 or not parts[2].startswith(b"/"):
-            raise HelperError(f"{path} has a malformed cgroup record; cannot attribute the instance's GPU processes")
-        paths.add(parts[2])
-    if not paths:
-        raise HelperError(f"{path} names no cgroup path to attribute the instance's GPU processes")
-    return paths
+    if not data.strip():
+        return None                          # a task that is exiting has no cgroup record
+    own = _parse_cgroup_v2(data)
+    if own is None:
+        # a process can exit between opening the file and reading it; an unreadable record of a
+        # process that is gone is "exited", anything else fails closed
+        if not path.parent.exists():
+            return None
+        raise HelperError(f"{path} is not a single well-formed cgroup v2 record; "
+                          "cannot attribute the instance's GPU processes")
+    return own
 
 
-def _instance_cgroup_scope(instance_id, *, containers_root, scope_prefix=SCOPE_PREFIX):
-    """The exact host cgroup path (bytes) of the instance's running engine container: the
-    running daemon's layout names containers by ID, and its systemd driver puts container <id>
-    in /system.slice/docker-<container id>.scope.  The container is found by name
-    (raytone-<instance_id>) in its state directory (the directory name is the container ID; a
-    running container's state is trusted to mean the scope exists).  Returns None when no such
-    container exists or it is not running (nothing is exempt).  An unreadable or inconsistent
-    state directory, or a malformed layout prefix, raises."""
+def _parse_cgroup_v2(data):
+    """The cgroup path of a /proc/<pid>/cgroup file holding exactly one well-formed cgroup v2
+    record ("0::<path>"), as bytes; None when the bytes are not that (the caller decides whether
+    the process merely exited).  The path must be absolute with no empty, "." or ".." component
+    and no control character."""
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()                          # the record's terminating LF
+    if len(lines) != 1:
+        return None
+    parts = lines[0].split(b":", 2)
+    if len(parts) != 3 or parts[0] != b"0" or parts[1] != b"" or not parts[2].startswith(b"/"):
+        return None
+    own = parts[2]
+    segments = own.split(b"/")[1:]
+    if own != b"/" and (not segments or any(s in (b"", b".", b"..") or any(c < 0x20 or c == 0x7f for c in s)
+                                            for s in segments)):
+        return None
+    return own
+
+
+def _instance_cgroup_scope(instance_id, *, info_path, docker_get=_docker_get, scope_prefix=SCOPE_PREFIX):
+    """The exact host cgroup path (bytes) of the instance's running engine container, from the
+    Docker daemon itself: GET /containers/json lists the container named raytone-<instance_id>
+    with its ID and state; only a running container is attributed, and its inspect record must
+    show Docker's default cgroup parent (an empty HostConfig.CgroupParent -- a per-container
+    override would move the scope elsewhere).  The systemd cgroup driver places container <id>
+    in scope_prefix + <id> + ".scope".  Returns None when no such container is running (nothing
+    is exempt).  An ambiguous listing, an invalid ID or an unsupported cgroup parent raises."""
     name = f"/raytone-{instance_id}"
     if not (isinstance(scope_prefix, str) and scope_prefix.startswith("/") and not scope_prefix.endswith("/")
             and ".." not in pathlib.PurePosixPath(scope_prefix).parts):
         raise HelperError(f"unusable Docker scope prefix {scope_prefix!r}")
-    root = pathlib.Path(containers_root)
-    try:
-        entries = sorted(root.iterdir(), key=lambda d: d.name)
-    except FileNotFoundError:
-        return None
-    except OSError as e:
-        raise HelperError(f"cannot inspect {root} to attribute the instance's GPU processes: {e}") from None
+    listing = docker_get("/containers/json?all=1", info_path)
+    if not isinstance(listing, list):
+        raise HelperError(f"the Docker daemon at {info_path} returned an unexpected container list")
     found = []
-    for d in entries:
-        cfg = d / "config.v2.json"
-        try:
-            text = cfg.read_text(errors="replace")
-        except FileNotFoundError:
-            continue
-        except OSError as e:
-            raise HelperError(f"cannot read {cfg} to attribute the instance's GPU processes: {e}") from None
-        try:
-            data = json.loads(text)
-        except ValueError:
-            raise HelperError(f"{cfg} is unreadable; cannot attribute the instance's GPU processes") from None
-        if not isinstance(data, dict) or data.get("Name") != name:
-            continue
-        cid = data.get("ID")
-        if not (isinstance(cid, str) and _SHA256_RE.fullmatch(cid) and cid == d.name):
-            raise HelperError(f"{cfg} does not name a valid container of its own directory; "
-                              "cannot attribute the instance's GPU processes")
-        state = data.get("State")
-        found.append((cid, isinstance(state, dict) and state.get("Running") is True))
+    for item in listing:
+        if not isinstance(item, dict):
+            raise HelperError(f"the Docker daemon at {info_path} returned an unexpected container entry")
+        names = item.get("Names")
+        if not isinstance(names, list):
+            raise HelperError(f"the Docker daemon at {info_path} returned a container without names")
+        if name in names:
+            found.append(item)
     if len(found) > 1:
         raise HelperError(f"more than one Docker container is named {name[1:]}; "
                           "cannot attribute the instance's GPU processes")
-    if not found or not found[0][1]:
+    if not found or found[0].get("State") != "running":
         return None                     # absent or not running: any device holder is external
-    return (scope_prefix + found[0][0] + ".scope").encode("ascii")
+    cid = found[0].get("Id")
+    if not (isinstance(cid, str) and _SHA256_RE.fullmatch(cid)):
+        raise HelperError(f"the Docker daemon at {info_path} reports an invalid ID for container {name[1:]}; "
+                          "cannot attribute the instance's GPU processes")
+    inspect = docker_get(f"/containers/{cid}/json", info_path)
+    host_config = inspect.get("HostConfig") if isinstance(inspect, dict) else None
+    parent = host_config.get("CgroupParent") if isinstance(host_config, dict) else None
+    if not isinstance(parent, str):
+        raise HelperError(f"the Docker daemon at {info_path} returned an unexpected inspect record for {name[1:]}; "
+                          "cannot attribute the instance's GPU processes")
+    if parent:
+        raise HelperError(f"container {name[1:]} uses cgroup parent {parent!r}; only Docker's default cgroup "
+                          "parent is supported, so the instance's GPU processes cannot be attributed")
+    return (scope_prefix + cid + ".scope").encode("ascii")
 
 
 def _in_container_scope(proc_root, pid, own_scope):
-    """Whether process `pid` runs in the container's cgroup: a host cgroup path in its
-    /proc/<pid>/cgroup must be `own_scope` (the exact path derived for the container) or a cgroup
-    below it.  A cgroup that merely carries the same scope name elsewhere in the hierarchy is not
-    the container.  A process that exited meanwhile is not attributed; an unreadable or malformed
-    cgroup file fails closed."""
-    paths = _cgroup_paths(proc_root, pid)
-    if paths is None:
+    """Whether process `pid` runs in the container's cgroup: its /proc/<pid>/cgroup path must be
+    `own_scope` (the exact path derived for the container) or a cgroup below it.  A cgroup that
+    merely carries the same scope name elsewhere in the hierarchy is not the container.  A
+    process that exited meanwhile is not attributed; an unreadable or malformed cgroup file
+    fails closed."""
+    own = _cgroup_path(proc_root, pid)
+    if own is None:
         return False
-    return any(p == own_scope or p.startswith(own_scope + b"/") for p in paths)
+    return own == own_scope or own.startswith(own_scope + b"/")
 
 
 def _check_external(handoff, platform, *, proc_root="/proc", kfd_node="/dev/kfd", own_scope=None):
@@ -1098,7 +1115,7 @@ def _default_watcher_start(instance_id, token, *, run_dir=RUN_DIR, run=subproces
 def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hostname=None,
           platform_probe=platform_mod.detect, systemctl=_systemctl, now=time.time, sleep=time.sleep, poll=1.0,
           handoff_opener=os.open, handoff_fstat=os.fstat, usage=gpu_usage, instance_usage=instance_gpu_usage,
-          proc_root="/proc", kfd_node="/dev/kfd", docker_layout=_docker_layout,
+          proc_root="/proc", kfd_node="/dev/kfd", docker_layout=_docker_layout, docker_get=_docker_get,
           lock_path=GPU_LOCK, max_ticks=None):
     """Root lifecycle supervisor for one GPU instance (`raytone-models-helper watch ID --token T`),
     a transient systemd unit whose ExecStopPost is `watch-ended`.
@@ -1118,7 +1135,7 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
     _check_id(instance_id)
     if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
         raise HelperError("watch requires the 32-hex generation token of its registration")
-    containers_root, scope_prefix = docker_layout()
+    info_path, scope_prefix = docker_layout()
     entry = _registry(run_dir) / f"{instance_id}.json"
     report = _report_path(run_dir, instance_id, token)
     ready = _ready_path(run_dir, instance_id)
@@ -1180,7 +1197,7 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
             # (shared-probe) and, in workstation mode, the desktop's render-node clients; the
             # instance's own container processes are attributed by their cgroup scope
             try:
-                own_scope = _instance_cgroup_scope(instance_id, containers_root=containers_root,
+                own_scope = _instance_cgroup_scope(instance_id, info_path=info_path, docker_get=docker_get,
                                                    scope_prefix=scope_prefix)
                 _check_external(handoff, plat, proc_root=proc_root, kfd_node=kfd_node, own_scope=own_scope)
             except HelperError as e:
