@@ -139,7 +139,14 @@ HANDOFF_MODES = ("shared-probe", "exclusive")
 # and the fields follow the engine's capability.  llamacpp keeps the schema 2 rules (a root-level
 # GGUF model_file and a positive max_tokens the in-image guard enforces); comfyui has neither a
 # model file nor a token-capped server, so both fields must be null and it takes no arguments.
+# ComfyUI has no token cap, so the permit bounds its work by a task admission instead: "task"
+# names the one workflow (sha256 of its canonical JSON, core/video.workflow_sha256) the engine's
+# guard accepts and how many submissions it may take.  The helper passes both to the AMD image's
+# raytone-comfyui guard (--single-task/--max-tasks), which admits exactly that workflow and
+# refuses every other submission route; nothing else can reach ComfyUI's /prompt.
 PROFILE_ENGINES = ("llamacpp", "comfyui")
+TASK_KEYS = ("workflow_sha256", "max_tasks")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -163,7 +170,9 @@ class HandoffProfile:
     deadline from start.  An instance is admitted only when it is the same engine (schema 3),
     image and snapshot and its arguments are no looser.  engine is None in a schema 2 record
     (the original llamacpp-only rules); a schema 3 record names its engine, and a comfyui profile
-    has model_file None and max_tokens None (no model file arg, no token cap to enforce)."""
+    has model_file None and max_tokens None (no model file arg, no token cap to enforce) and names
+    one admitted task: its workflow sha256 and the submission count (task is a sorted tuple of
+    the task's fields; empty for llamacpp)."""
     engine: str                 # None in schema 2; a PROFILE_ENGINES member in schema 3
     image: str
     snapshot: str
@@ -175,6 +184,7 @@ class HandoffProfile:
     gtt_free_floor_gib: int
     mem_free_floor_gib: int
     deadline_s: int
+    task: tuple = ()            # comfyui only: (("max_tasks", N), ("workflow_sha256", HEX64))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -221,14 +231,29 @@ def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
         if isinstance(v, int) and not isinstance(v, bool):
             continue
         return None
+    task = ()
     if schema == HANDOFF_SCHEMA_3 and engine == "comfyui":
         # comfyui has no model-file argument and no token-capped server: both fields are null
-        # and a comfyui profile carries no arguments (the instance must therefore run with none)
+        # and a comfyui profile carries no arguments (the instance must therefore run with none).
+        # Its work is bounded by a task admission instead: exactly one workflow digest and a
+        # positive submission count; a comfyui profile without it is not a permit.
         if model_file is not None or max_tokens is not None or args:
             return None
+        raw_task = raw.get("task")
+        if not isinstance(raw_task, dict) or tuple(sorted(raw_task)) != tuple(sorted(TASK_KEYS)):
+            return None
+        digest, max_tasks = raw_task["workflow_sha256"], raw_task["max_tasks"]
+        if not (isinstance(digest, str) and _SHA256_RE.match(digest)):
+            return None
+        if not (isinstance(max_tasks, int) and not isinstance(max_tasks, bool) and max_tasks > 0):
+            return None
+        task = (("max_tasks", max_tasks), ("workflow_sha256", digest))
     else:
         # schema 2 (llamacpp only) and schema 3 llamacpp: one root-level GGUF name, a positive
-        # generation cap the in-image guard enforces
+        # generation cap the in-image guard enforces; no task admission (and a task field is
+        # refused rather than silently ignored)
+        if "task" in raw:
+            return None
         if not (isinstance(model_file, str) and model_file and "/" not in model_file
                 and model_file not in (".", "..")):
             return None
@@ -243,7 +268,7 @@ def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
         if not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
             return None
     return HandoffProfile(engine, image, snapshot, model_file, tuple(sorted(args.items())), memory_gib, max_tokens,
-                          budget, gtt_floor, mem_floor, deadline)
+                          budget, gtt_floor, mem_floor, deadline, task)
 
 
 def _handoff_identity(raw):
@@ -569,7 +594,7 @@ def _check_gpu_permit(platform, spec, *, handoff_path=HANDOFF_PATH, hostname=Non
                           "mode shared-probe|exclusive, host, pci_bdf, confirmed_by, decision_ref, expires, "
                           "profile_id, profile{image, snapshot, model_file, args, memory_gib, max_tokens, "
                           "gpu_budget_gib, gtt_free_floor_gib, mem_free_floor_gib, deadline_s[, engine]}, "
-                          "external_identities)")
+                          "comfyui profiles also task{workflow_sha256, max_tasks}, external_identities)")
     if handoff.host != host:
         raise HelperError(f"GPU permit record is for {handoff.host}, not {host}")
     if handoff.pci_bdf != platform.pci_bdf:
@@ -1426,6 +1451,12 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
         # the guard in the AMD image enforces this cap on every generation request; llama-server
         # itself treats --n-predict only as its default
         argv += ["--n-predict", str(handoff.profile.max_tokens)]
+    if amd_gpu and s.engine == "comfyui":
+        # the guard in the AMD image (raytone-comfyui) puts ComfyUI behind an admission proxy that
+        # accepts only this workflow digest, at most max_tasks times, and refuses every other
+        # submission route; a comfyui instance without the permit's task never starts
+        task = dict(handoff.profile.task)
+        argv += ["--single-task", task["workflow_sha256"], "--max-tasks", str(task["max_tasks"])]
     return argv
 
 

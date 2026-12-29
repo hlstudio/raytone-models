@@ -24,6 +24,7 @@ from tests.test_store import SHA, put
 AMD_IMG = f"raytone/llamacpp-amd-gfx1151@{DIGEST}"
 CPU_IMG = f"raytone/scene-cpu-amd64@{DIGEST}"
 COMFY_IMG = f"raytone/comfyui-amd-gfx1151@{DIGEST}"
+TASK_SHA = "0123456789abcdef" * 4     # the one admitted workflow digest a comfyui permit names
 
 
 def amd_platform(render_node="/dev/dri/renderD128", **over):
@@ -306,11 +307,15 @@ class AmdHelperTests(unittest.TestCase):
                   "profile_id": "pi-h3",
                   "profile": {"engine": "comfyui", "image": COMFY_IMG, "snapshot": H3, "model_file": None,
                               "args": {}, "memory_gib": 50, "max_tokens": None,
+                              "task": {"workflow_sha256": TASK_SHA, "max_tasks": 1},
                               **self.BUDGET},
                   "external_identities": []}
         for k, v in over.items():
             if k == "profile":
-                permit["profile"] = {**permit["profile"], **v}
+                base = dict(permit["profile"])
+                if v.get("engine", base["engine"]) != "comfyui":
+                    base.pop("task", None)      # only a comfyui profile names a task
+                permit["profile"] = {**base, **v}
             else:
                 permit[k] = v
         self.handoff.write_text(json.dumps(permit))
@@ -924,8 +929,13 @@ class AmdHelperTests(unittest.TestCase):
         argv = helper.run_argv("pi-h3", **self.paths)
         self.assertIn("--device=/dev/kfd", argv)
         self.assertIn(f"--device={self.render}", argv)
-        self.assertEqual(argv[-5:], ["raytone-comfyui", "--models", "/hf/hub/" + H3, "--port", "8000"])
+        self.assertEqual(argv[argv.index("raytone-comfyui"):],
+                         ["raytone-comfyui", "--models", "/hf/hub/" + H3, "--port", "8000",
+                          "--single-task", TASK_SHA, "--max-tasks", "1"])
         self.assertNotIn("--n-predict", argv)
+        # the permit's task admission is carried on the profile: digest and submission count
+        self.assertEqual(dict(helper.load_handoff(self.handoff, fstat=root_fstat()).profile.task),
+                         {"workflow_sha256": TASK_SHA, "max_tasks": 1})
         helper._RUN_LOCK_FDS.pop().close()      # the ExecStart run lock ended (nobody exec'd docker)
         self.assertTrue(helper.stop("pi-h3", **self.paths))
         self.assertFalse((self.run / "instances" / "pi-h3.json").exists())
@@ -977,6 +987,17 @@ class AmdHelperTests(unittest.TestCase):
                 ("comfy model_file", {**comfy, "model_file": "x.gguf"}),
                 ("comfy max_tokens", {**comfy, "max_tokens": 64}),
                 ("comfy args", {**comfy, "args": {"gpu-only": True}}),
+                ("comfy no task", {k: v for k, v in comfy.items() if k != "task"}),
+                ("comfy task not a dict", {**comfy, "task": TASK_SHA}),
+                ("comfy task missing max", {**comfy, "task": {"workflow_sha256": TASK_SHA}}),
+                ("comfy task missing sha", {**comfy, "task": {"max_tasks": 1}}),
+                ("comfy task extra key", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": 1, "steps": 2}}),
+                ("comfy task upper sha", {**comfy, "task": {"workflow_sha256": TASK_SHA.upper(), "max_tasks": 1}}),
+                ("comfy task short sha", {**comfy, "task": {"workflow_sha256": TASK_SHA[:63], "max_tasks": 1}}),
+                ("comfy task zero tasks", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": 0}}),
+                ("comfy task bool tasks", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": True}}),
+                ("comfy task string tasks", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": "1"}}),
+                ("llamacpp task", {**llamacpp_profile, "task": {"workflow_sha256": TASK_SHA, "max_tasks": 1}}),
                 ("llamacpp null file", {**llamacpp_profile, "model_file": None}),
                 ("llamacpp null cap", {**llamacpp_profile, "max_tokens": None}),
                 ("llamacpp bool cap", {**llamacpp_profile, "max_tokens": True}),
