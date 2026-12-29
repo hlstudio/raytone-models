@@ -174,19 +174,7 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
             return
         if not 0 < n <= MAX_BODY:
             return
-        deadline = time.monotonic() + DRAIN_TIMEOUT
-        try:
-            while n > 0:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    break
-                self.connection.settimeout(left)
-                chunk = self.rfile.read(min(DRAIN_CHUNK, n))
-                if not chunk:
-                    break
-                n -= len(chunk)
-        except (OSError, TimeoutError):
-            pass
+        _read_up_to(self.connection, self.rfile, n, DRAIN_TIMEOUT)
 
     def _deny(self, reason):
         self._drain()
@@ -232,13 +220,7 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
         if n < 0 or n > MAX_BODY:
             self._deny("request body is too large")
             return
-        self.connection.settimeout(BODY_TIMEOUT)
-        try:
-            body = self.rfile.read(n)
-        except (OSError, TimeoutError):
-            self._drained = True
-            self._json(403, {"error": "the request body did not arrive"})
-            return
+        body = _read_up_to(self.connection, self.rfile, n, BODY_TIMEOUT)
         if len(body) < n:
             self._drained = True
             self._json(403, {"error": "the request body did not arrive"})
@@ -254,6 +236,28 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
         self._deny("this route is not available through the task admission")
 
     do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = _refuse
+
+
+def _read_up_to(conn, rfile, n, timeout):
+    """Read at most n bytes of a request body, giving up after timeout seconds in total. Each
+    round is one raw read1 and the remaining time is recomputed, so a client that trickles a
+    byte at a time cannot hold the handler thread past the deadline."""
+    deadline = time.monotonic() + timeout
+    chunks = []
+    while n > 0:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        conn.settimeout(left)
+        try:
+            chunk = rfile.read1(min(DRAIN_CHUNK, n))
+        except (OSError, TimeoutError):
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        n -= len(chunk)
+    return b"".join(chunks)
 
 
 def make_server(listen_port, upstream, admission, *, upstream_timeout=30):

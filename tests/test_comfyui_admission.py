@@ -344,6 +344,43 @@ class ComfyGuardTests(unittest.TestCase):
         status, _ = self.call("GET", "/system_stats")
         self.assertEqual(status, 200)
 
+    def test_a_trickling_refused_body_cannot_hold_the_thread_past_the_drain_deadline(self):
+        # one byte every 0.4 s: each recv is under the socket timeout, but the whole body is not
+        # arriving in time -- the deadline is total, so the 403 still comes within ~DRAIN_TIMEOUT
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        stop = threading.Event()
+
+        def trickle():
+            try:
+                for _ in range(20):
+                    if stop.is_set():
+                        break
+                    s.sendall(b"x")
+                    time.sleep(0.4)
+            except OSError:
+                pass
+
+        t0 = time.monotonic()
+        s.sendall(b"POST /queue HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 40\r\n\r\n")
+        t = threading.Thread(target=trickle, daemon=True)
+        t.start()
+        try:
+            s.settimeout(9)
+            data = b""
+            while b"403" not in data:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            elapsed = time.monotonic() - t0
+        finally:
+            stop.set()
+            s.close()
+            t.join(timeout=2)
+        self.assertIn(b"403", data)
+        self.assertLess(elapsed, 4.5)          # ~2 s deadline + slack, not 8 s of trickle
+        self.assertEqual(self.upstream.seen, [])
+
     def test_an_admitted_submission_counts_even_when_comfyui_is_down(self):
         server = mod.make_server(0, ("127.0.0.1", closed_port()), mod.Admission(self.digest, 1), upstream_timeout=1)
         port = server.server_address[1]
