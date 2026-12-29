@@ -45,11 +45,13 @@ RUN git clone "$COMFYUI_URL" /opt/ComfyUI \
  && rm -rf /opt/ComfyUI/.git
 
 # The ROCm torch build stays (the requirements' own torch/torchvision/torchaudio lines would
-# clobber it). A prepared wheels/ directory (the three cp313 ROCm wheels) enables the offline
-# install; without it they come from TORCH_INDEX.
+# clobber it). A prepared wheels/ directory in the build context (the three cp313 ROCm wheels
+# and triton_rocm) enables the offline install; without wheels they come from TORCH_INDEX. Only
+# wheels/ is bound (the directory exists in the repository), so editing the adapter or this
+# Dockerfile does not invalidate this layer.
 RUN grep -vE '^(torch|torchvision|torchaudio)([^a-z_-]|$)' /opt/ComfyUI/requirements.txt > /tmp/requirements.txt \
  && /usr/local/bin/python3 -m pip install --no-cache-dir --index-url "$PYPI_INDEX" "pip==26.3.1" "setuptools==84.2.1" "wheel==0.48.0"
-RUN --mount=type=bind,source=.,target=/build \
+RUN --mount=type=bind,source=wheels,target=/build/wheels \
     set -eu; \
     if ls /build/wheels/torch-*.whl >/dev/null 2>&1; then \
       /usr/local/bin/python3 -m pip install --no-cache-dir --find-links /build/wheels --index-url "$PYPI_INDEX" \

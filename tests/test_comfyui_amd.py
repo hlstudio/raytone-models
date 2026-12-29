@@ -52,6 +52,9 @@ class ComfyuiAmdDockerfileTests(unittest.TestCase):
         self.assertIn("ARG TORCHAUDIO_VERSION=2.11.0+rocm7.2", self.live)
         self.assertIn("grep -vE '^(torch|torchvision|torchaudio)([^a-z_-]|$)' /opt/ComfyUI/requirements.txt > /tmp/requirements.txt", self.live)
         # wheels/ in the build context makes the torch install local; otherwise TORCH_INDEX
+        self.assertIn("RUN --mount=type=bind,source=wheels,target=/build/wheels", self.live)
+        self.assertNotIn("source=.,target=/build", self.live)   # adapter edits must not rebuild the pip layer
+        self.assertTrue((ROOT / "engines/comfyui/wheels").is_dir())   # the mount source exists in a clean checkout
         self.assertIn('if ls /build/wheels/torch-*.whl >/dev/null 2>&1; then', self.live)
         self.assertIn("--find-links /build/wheels --index-url \"$PYPI_INDEX\"", self.live)
         self.assertIn('--index-url "$TORCH_INDEX" --extra-index-url "$PYPI_INDEX"', self.live)
