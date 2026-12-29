@@ -925,6 +925,8 @@ class AmdHelperTests(unittest.TestCase):
         self.assertEqual(self.calls[-1], ["start", "raytone-engine@pi-h3.service"])
         self.assertFalse((self.run / "pi-h3.watch-cap").exists())
         self.assertTrue((self.run / "pi-h3.watch-token").exists())
+        # the task admission the guard is started with is recorded for the supervisor
+        self.assertEqual((self.run / "pi-h3.watch-task").read_text(), f"{TASK_SHA}:1")
         self.assertEqual(self.watchers[-1][0], "pi-h3")
         argv = helper.run_argv("pi-h3", **self.paths)
         self.assertIn("--device=/dev/kfd", argv)
@@ -939,6 +941,7 @@ class AmdHelperTests(unittest.TestCase):
         helper._RUN_LOCK_FDS.pop().close()      # the ExecStart run lock ended (nobody exec'd docker)
         self.assertTrue(helper.stop("pi-h3", **self.paths))
         self.assertFalse((self.run / "instances" / "pi-h3.json").exists())
+        self.assertFalse((self.run / "pi-h3.watch-task").exists())
         # the same permit does not admit looser or different instances
         for name, spec_over, regex in (
                 ("args", dict(args={"gpu-only": True}), r"args outside the GPU permit pi-h3: gpu-only"),
@@ -994,6 +997,8 @@ class AmdHelperTests(unittest.TestCase):
                 ("comfy task extra key", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": 1, "steps": 2}}),
                 ("comfy task upper sha", {**comfy, "task": {"workflow_sha256": TASK_SHA.upper(), "max_tasks": 1}}),
                 ("comfy task short sha", {**comfy, "task": {"workflow_sha256": TASK_SHA[:63], "max_tasks": 1}}),
+                ("comfy task newline sha", {**comfy, "task": {"workflow_sha256": TASK_SHA + "\n", "max_tasks": 1}}),
+                ("comfy task long sha", {**comfy, "task": {"workflow_sha256": TASK_SHA + "0", "max_tasks": 1}}),
                 ("comfy task zero tasks", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": 0}}),
                 ("comfy task bool tasks", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": True}}),
                 ("comfy task string tasks", {**comfy, "task": {"workflow_sha256": TASK_SHA, "max_tasks": "1"}}),
@@ -1022,7 +1027,11 @@ class AmdHelperTests(unittest.TestCase):
         self.write_handoff3(profile={"engine": "llamacpp", "image": AMD_IMG, "snapshot": GGUF,
                                      "model_file": "Qwen3-0.6B-Q4_K_M.gguf", "args": dict(self.PERMIT_ARGS),
                                      "memory_gib": 64, "max_tokens": 64}, profile_id="qwen3-probe")
+        # a task record an earlier comfyui generation of this id left is removed: llamacpp has none
+        self.run.mkdir(parents=True, exist_ok=True)
+        (self.run / "qwen38-27b.watch-task").write_text(f"{TASK_SHA}:1")
         self.start(amd_gpu_spec())
+        self.assertFalse((self.run / "qwen38-27b.watch-task").exists())
         self.assertEqual((self.run / "qwen38-27b.watch-cap").read_text(), "64")
         argv = helper.run_argv("qwen38-27b", **self.paths)
         self.assertEqual(argv[-2:], ["--n-predict", "64"])
@@ -1045,14 +1054,19 @@ class AmdHelperTests(unittest.TestCase):
         ready = self.run / "pi-h3.watch-ready"
         token_file = self.run / "pi-h3.watch-token"
         cap_file = self.run / "pi-h3.watch-cap"
+        task_file = self.run / "pi-h3.watch-task"
 
-        def run_watch(**over):
+        def run_watch(task=f"{TASK_SHA}:1", **over):
             self.calls.clear()
             if report.exists():
                 report.unlink()
             entry.write_text(spec_json)
             token_file.write_text(tok)
             cap_file.unlink(missing_ok=True)
+            if task is None:
+                task_file.unlink(missing_ok=True)
+            else:
+                task_file.write_text(task)
             t = {"v": 1000}
             kw = dict(token=tok, run_dir=self.run, handoff_path=self.handoff, hostname="raytone-gmktec-evox3",
                       platform_probe=lambda: self.plat, systemctl=self.calls.append,
@@ -1078,7 +1092,7 @@ class AmdHelperTests(unittest.TestCase):
             self.assertEqual(got, reason)
             self.assertEqual(self.calls, [["stop", "raytone-engine@pi-h3.service"]])
             self.assertFalse(entry.exists() or token_file.exists() or ready.exists())
-            self.assertFalse(cap_file.exists())
+            self.assertFalse(cap_file.exists() or task_file.exists())
             self.assertEqual(json.loads(report.read_text())["stopped_reason"], reason)
 
         # the permit expires mid-run
@@ -1091,6 +1105,22 @@ class AmdHelperTests(unittest.TestCase):
                                          "max_tokens": 64, "image": AMD_IMG, "snapshot": GGUF},
                                 profile_id="qwen3-probe")
         expect("the GPU permit qwen3-probe is for engine llamacpp, not comfyui", sleep=rewrite_engine)
+        # the permit now names another approved workflow: the running guard still admits the old one
+        self.write_handoff3(profile={"task": {"workflow_sha256": "ab" * 32, "max_tasks": 1}})
+        expect(f"the GPU permit changed the task admission; the running engine admits the task "
+               f"it was started with ({TASK_SHA}:1)")
+        # the permit tightened max_tasks (3 -> 1): the running guard was started with 3
+        self.write_handoff3(profile={"task": {"workflow_sha256": TASK_SHA, "max_tasks": 1}})
+        expect(f"the GPU permit changed the task admission; the running engine admits the task "
+               f"it was started with ({TASK_SHA}:3)", task=f"{TASK_SHA}:3")
+        # a comfyui generation without a recorded task is refused (the guard's admission is unknown)
+        self.write_handoff3()
+        expect("the GPU permit changed the task admission; the running engine admits the task it was started with (None)",
+               task=None)
+        # the same task record is kept across ticks when the permit is unchanged
+        self.write_handoff3()
+        self.assertIsNone(run_watch(max_ticks=3))
+        self.assertEqual(self.calls, [])
         # over the attributed GPU budget
         self.write_handoff3()
         expect("the instance's attributed GPU usage 3221225472 B is over the 2 GiB budget",

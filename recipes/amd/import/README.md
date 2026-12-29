@@ -24,8 +24,8 @@ As the owner of the model store:
 
 1. Download the files listed in `models.json` from ModelScope (the revisions are ModelScope's
    for these repositories; ModelScope's SHA-256 values match the manifest) and arrange them
-   under a source directory as `ORG/REPO/PATH` — for a file with a `source`, as
-   `ORG/<source.repo>/<source.path>`.
+   under a source directory as `SOURCE/ORG/REPO/PATH` — for a file with a `source`, as
+   `SOURCE/<source.repo>/<source.path>`.
 2. From this directory run `python3 import_models.py SOURCE /var/lib/raytone-models/hf`.
    Every file is checked for byte count and SHA-256 before any snapshot is published; an
    existing repository is never replaced.

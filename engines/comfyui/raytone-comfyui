@@ -30,14 +30,18 @@ import urllib.parse
 SNAPSHOT_RE = re.compile(r"^/hf/hub/models--[A-Za-z0-9_.-]+--[A-Za-z0-9_.-]+/snapshots/[0-9a-f]{40}$")
 FOLDERS = ("diffusion_models", "text_encoders", "vae", "loras", "embeddings", "model_patches", "checkpoints")
 INTERNAL_PORT = 8188
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")      # node names and ComfyUI prompt ids (uuids)
+SHA256_RE = re.compile(r"[0-9a-f]{64}")        # fullmatch only: exactly 64 chars, no newline
+NAME_RE = re.compile(r"[A-Za-z0-9_-]+")        # node names and ComfyUI prompt ids (uuids)
+SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")  # one file or folder name, no dots-only
 MAX_BODY = 16 * 1024 * 1024
 # read-only ComfyUI routes the CLI, the instances list and the health probe call
 GET_EXACT = ("/system_stats", "/object_info", "/queue", "/history")
 GET_PREFIX = ("/object_info/", "/history/")
 VIEW_QUERY_KEYS = frozenset(("filename", "subfolder", "type"))
 PROMPT_KEYS = frozenset(("prompt", "client_id"))
+# the only Content-Type the proxy sends with an admitted submission: the body is re-encoded from
+# the very object whose digest was checked, so ComfyUI decodes exactly that workflow
+PROMPT_CONTENT_TYPE = "application/json; charset=utf-8"
 
 
 def canonical_sha256(workflow):
@@ -47,18 +51,39 @@ def canonical_sha256(workflow):
                           .encode("utf-8")).hexdigest()
 
 
+def _safe_name(value):
+    """One plain file or folder name: no slash, no backslash, no brackets (ComfyUI reads a
+    trailing " [input]"/" [temp]"/" [output]" on a /view filename as a directory annotation),
+    no ".." and nothing hidden."""
+    return isinstance(value, str) and SEGMENT_RE.fullmatch(value) is not None and ".." not in value
+
+
+def _safe_subfolder(value):
+    """A relative ComfyUI subfolder: empty or plain names joined by single slashes, none of
+    them "..", bracketed or hidden."""
+    return isinstance(value, str) and (value == "" or all(_safe_name(part) for part in value.split("/")))
+
+
 def allowed_get(path):
     """True for the read-only routes the proxy forwards: status, node info, queue, history and
-    output downloads. Everything else (/, /prompt, /api/*, /ws, /upload, ...) is refused."""
+    output downloads. Everything else (/, /prompt, /api/*, /ws, /upload, ...) is refused.
+    /view serves outputs only: ComfyUI lets a filename carry a directory annotation such as
+    "x.png [input]" that overrides the type parameter, so the decoded filename and subfolder
+    must be plain names (no brackets, no "..", no separators) and type must be output."""
     u = urllib.parse.urlsplit(path)
     if u.path in GET_EXACT:
         return True
     if u.path == "/view":
         q = urllib.parse.parse_qs(u.query, keep_blank_values=True)
-        return (set(q) <= VIEW_QUERY_KEYS and len(q.get("filename", [])) == 1
-                and q.get("type", ["output"])[0] == "output")
+        if not set(q) <= VIEW_QUERY_KEYS or any(len(v) != 1 for v in q.values()):
+            return False
+        if q.get("type", ["output"])[0] != "output":
+            return False
+        name = q.get("filename", [""])[0]
+        return (_safe_name(name) and "." in name
+                and _safe_subfolder(q.get("subfolder", [""])[0]))
     for prefix in GET_PREFIX:
-        if u.path.startswith(prefix) and NAME_RE.match(u.path[len(prefix):]):
+        if u.path.startswith(prefix) and NAME_RE.fullmatch(u.path[len(prefix):]):
             return True
     return False
 
@@ -68,7 +93,7 @@ class Admission:
     submission count. submit() admits a body only once per allowed submission; the count is
     taken before ComfyUI sees the request, so a failed or repeated submission never frees a slot."""
     def __init__(self, digest, max_tasks=1):
-        if not (isinstance(digest, str) and SHA256_RE.match(digest)):
+        if not (isinstance(digest, str) and SHA256_RE.fullmatch(digest)):
             raise ValueError("--single-task: a lowercase sha256 hex digest")
         if not (isinstance(max_tasks, int) and not isinstance(max_tasks, bool) and max_tasks > 0):
             raise ValueError("--max-tasks: a positive integer")
@@ -78,26 +103,34 @@ class Admission:
         self.lock = threading.Lock()
 
     def submit(self, body):
-        """body: the POST /prompt request body (bytes). Returns (admitted, reason)."""
+        """body: the POST /prompt request body (bytes). Returns (admitted, reason, forward):
+        forward is the body ComfyUI must receive -- the checked object re-encoded as UTF-8 JSON
+        with a fixed Content-Type -- so the workflow ComfyUI runs is the one whose digest was
+        checked, whatever charset the client declared."""
         try:
             data = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return False, "request body is not JSON"
+            return False, "request body is not JSON", None
         if not isinstance(data, dict):
-            return False, "request body is not a JSON object"
+            return False, "request body is not a JSON object", None
         extra = sorted(set(data) - PROMPT_KEYS)
         if extra:
-            return False, "only the approved prompt submission is accepted (unexpected: " + ", ".join(extra) + ")"
+            return False, ("only the approved prompt submission is accepted (unexpected: "
+                           + ", ".join(extra) + ")"), None
         wf = data.get("prompt")
         if not isinstance(wf, dict) or not wf:
-            return False, "no workflow in the submission"
+            return False, "no workflow in the submission", None
         if canonical_sha256(wf) != self.digest:
-            return False, "the workflow is not the task the GPU permit admits"
+            return False, "the workflow is not the task the GPU permit admits", None
+        # the body ComfyUI gets is this object and nothing else: re-encoded UTF-8 JSON, sent with
+        # PROMPT_CONTENT_TYPE; the client's own headers and bytes are never forwarded
+        forward = json.dumps(data, ensure_ascii=False).encode("utf-8")
         with self.lock:
             if self.count >= self.max_tasks:
-                return False, f"the GPU permit admits {self.max_tasks} task(s); the task was already submitted"
+                return False, (f"the GPU permit admits {self.max_tasks} task(s); the task was "
+                               "already submitted"), None
             self.count += 1
-            return True, ""
+            return True, "", forward
 
 
 class GuardHandler(http.server.BaseHTTPRequestHandler):
@@ -115,18 +148,31 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _drain(self):
+        """Read a refused request's body (bounded) before answering, so the client gets the 403
+        instead of a reset connection while it is still sending."""
+        if getattr(self, "_drained", False):
+            return
+        self._drained = True
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return
+        if 0 < n <= MAX_BODY:
+            try:
+                self.rfile.read(n)
+            except OSError:
+                pass
+
     def _deny(self, reason):
+        self._drain()
         self._json(403, {"error": reason})
 
     def _forward(self, method, body=None):
         host, port = self.server.upstream
         conn = http.client.HTTPConnection(host, port, timeout=self.server.upstream_timeout)
         try:
-            headers = {}
-            if body is not None and self.headers.get("Content-Type"):
-                headers["Content-Type"] = self.headers["Content-Type"]
-            if self.headers.get("Accept"):
-                headers["Accept"] = self.headers["Accept"]
+            headers = {"Content-Type": PROMPT_CONTENT_TYPE} if body is not None else {}
             conn.request(method, self.path, body=body, headers=headers)
             r = conn.getresponse()
             data = r.read()
@@ -160,11 +206,12 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
             self._deny("request body is too large")
             return
         body = self.rfile.read(n)
-        ok, reason = self.server.admission.submit(body)
+        self._drained = True
+        ok, reason, forward = self.server.admission.submit(body)
         if not ok:
             self._deny(reason)
             return
-        self._forward("POST", body)
+        self._forward("POST", forward)
 
     def _refuse(self):
         self._deny("this route is not available through the task admission")
@@ -213,7 +260,7 @@ def parse_args(argv=None):
         if any(x == "--max-tasks" or x.startswith("--max-tasks=") for x in argv):
             sys.exit("--max-tasks: needs --single-task")
     else:
-        if not SHA256_RE.match(a.single_task):
+        if not SHA256_RE.fullmatch(a.single_task):
             sys.exit("--single-task: a lowercase sha256 hex digest")
         if a.max_tasks < 1:
             sys.exit("--max-tasks: a positive integer")

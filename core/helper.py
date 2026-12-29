@@ -146,7 +146,7 @@ HANDOFF_MODES = ("shared-probe", "exclusive")
 # refuses every other submission route; nothing else can reach ComfyUI's /prompt.
 PROFILE_ENGINES = ("llamacpp", "comfyui")
 TASK_KEYS = ("workflow_sha256", "max_tasks")
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")          # a full digest: exactly 64 chars, no newline
 
 
 @dataclasses.dataclass(frozen=True)
@@ -243,7 +243,7 @@ def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
         if not isinstance(raw_task, dict) or tuple(sorted(raw_task)) != tuple(sorted(TASK_KEYS)):
             return None
         digest, max_tasks = raw_task["workflow_sha256"], raw_task["max_tasks"]
-        if not (isinstance(digest, str) and _SHA256_RE.match(digest)):
+        if not (isinstance(digest, str) and _SHA256_RE.fullmatch(digest)):
             return None
         if not (isinstance(max_tasks, int) and not isinstance(max_tasks, bool) and max_tasks > 0):
             return None
@@ -671,6 +671,17 @@ def _cap_path(run_dir, instance_id):
     return pathlib.Path(run_dir) / f"{instance_id}.watch-cap"
 
 
+def _task_path(run_dir, instance_id):
+    return pathlib.Path(run_dir) / f"{instance_id}.watch-task"
+
+
+def _task_record(task):
+    """How the task admission a generation was started with is recorded for its supervisor:
+    the workflow digest and the submission count, e.g. <64 hex>:1."""
+    t = dict(task)
+    return f"{t['workflow_sha256']}:{t['max_tasks']}"
+
+
 def _report_path(run_dir, instance_id, token):
     return pathlib.Path(run_dir) / f"{instance_id}.{token[:8]}.watch.json"
 
@@ -833,6 +844,7 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
     report = _report_path(run_dir, instance_id, token)
     ready = _ready_path(run_dir, instance_id)
     cap = _read_text(_cap_path(run_dir, instance_id))
+    task = _read_text(_task_path(run_dir, instance_id))
     started = now()
     ticks = max_ticks
     ready_written = False
@@ -877,6 +889,11 @@ def watch(instance_id, *, token, run_dir=RUN_DIR, handoff_path=HANDOFF_PATH, hos
                         # the guard in the running engine enforces the cap it was started with
                         reason = ("the GPU permit changed the generation cap; the running engine enforces "
                                   f"the cap it was started with ({cap})")
+                    elif handoff.profile.task and (task is None or _task_record(handoff.profile.task) != task):
+                        # the admission proxy in the running engine admits the task it was started
+                        # with; a permit that now names another workflow or count revokes it
+                        reason = ("the GPU permit changed the task admission; the running engine admits "
+                                  f"the task it was started with ({task})")
         if reason is None:
             p = handoff.profile
             if t - started > p.deadline_s:
@@ -1184,7 +1201,7 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
     gated = plat is not None and plat.is_amd
     replacing = None
     old_units = []
-    token = token_path = ready_path = cap_path = None
+    token = token_path = ready_path = cap_path = task_path = None
     with (gpu_lock(lock_path) if gated else contextlib.nullcontext()):
         if gated:
             holder = _run_lock_info(run_lock_path)
@@ -1222,6 +1239,7 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             token_path = _token_path(run_dir, s.id)
             ready_path = _ready_path(run_dir, s.id)
             cap_path = _cap_path(run_dir, s.id)
+            task_path = _task_path(run_dir, s.id)
             old_units = [u for u in (_read_text(_units_path(run_dir, s.id)) or "").splitlines()
                          if u and u != _watch_unit(s.id, token)]
         stopped_old = False
@@ -1263,13 +1281,20 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             _write(token_path, token)
             if amd_gpu:
                 # llamacpp records the cap its guard enforces; a comfyui permit has no token cap,
-                # and any cap left by an earlier generation of this id is removed here
+                # and any cap left by an earlier generation of this id is removed here. A comfyui
+                # permit records the task admission its guard enforces (workflow digest and
+                # count); llamacpp has none and removes a record an earlier comfyui generation left
                 if handoff.profile.max_tokens is None:
                     cap_path.unlink(missing_ok=True)
                 else:
                     _write(cap_path, str(handoff.profile.max_tokens))
+                if handoff.profile.task:
+                    _write(task_path, _task_record(handoff.profile.task))
+                else:
+                    task_path.unlink(missing_ok=True)
             else:
                 cap_path.unlink(missing_ok=True)
+                task_path.unlink(missing_ok=True)
                 _units_path(run_dir, s.id).unlink(missing_ok=True)
             ready_path.unlink(missing_ok=True)
         entry = _registry(run_dir) / f"{s.id}.json"
@@ -1282,6 +1307,7 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
                 token_path.unlink(missing_ok=True)
                 ready_path.unlink(missing_ok=True)
                 cap_path.unlink(missing_ok=True)
+                task_path.unlink(missing_ok=True)
             if isinstance(e, subprocess.CalledProcessError):
                 raise HelperError(f"{unit} did not start ({e.returncode})") from None
             raise
@@ -1293,7 +1319,7 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             deadline = time.monotonic() + run_wait
             while _run_lock_info(run_lock_path) != s.id:
                 if time.monotonic() >= deadline:
-                    raise _rollback_reason(systemctl, unit, [entry, token_path, ready_path, cap_path],
+                    raise _rollback_reason(systemctl, unit, [entry, token_path, ready_path, cap_path, task_path],
                                            f"{unit} did not reach its ExecStart within {run_wait:g}s",
                                            watcher_start=watcher_start, watch_args=(s.id, token),
                                            stop_retry=stop_retry, retry_args=(s.id, token))
@@ -1304,7 +1330,7 @@ def start(text, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=_systemctl, en
             try:
                 watcher_start(s.id, token)
             except Exception as e:
-                raise _rollback_reason(systemctl, unit, [entry, token_path, ready_path, cap_path],
+                raise _rollback_reason(systemctl, unit, [entry, token_path, ready_path, cap_path, task_path],
                                        f"could not start the GPU permit supervisor: {e}",
                                        watcher_start=watcher_start, watch_args=(s.id, token),
                                        stop_retry=stop_retry, retry_args=(s.id, token)) from e
@@ -1336,7 +1362,7 @@ def stop(instance_id, *, store=None, run_dir=RUN_DIR, cache=CACHE, systemctl=_sy
         systemctl(["stop", f"raytone-engine@{instance_id}.service"])
         for p in (_registry(run_dir) / f"{instance_id}.json", _token_path(run_dir, instance_id),
                   _ready_path(run_dir, instance_id), _cap_path(run_dir, instance_id),
-                  _units_path(run_dir, instance_id)):
+                  _task_path(run_dir, instance_id), _units_path(run_dir, instance_id)):
             p.unlink(missing_ok=True)
         return True
 
@@ -1369,7 +1395,7 @@ def watch_ended(instance_id, token, *, run_dir=RUN_DIR, systemctl=_systemctl, lo
                     if _read_text(_token_path(run_dir, instance_id)) != token or entry.exists():
                         return "superseded"      # a newer generation or registration appeared meanwhile
                     for p in (_ready_path(run_dir, instance_id), _token_path(run_dir, instance_id),
-                              _cap_path(run_dir, instance_id)):
+                              _cap_path(run_dir, instance_id), _task_path(run_dir, instance_id)):
                         p.unlink(missing_ok=True)
                 return "clean"
             except HelperError as e:

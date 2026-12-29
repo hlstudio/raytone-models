@@ -51,7 +51,7 @@ class _UpstreamHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def _answer(self, method, body=b""):
-        self.server.seen.append((method, self.path, body))
+        self.server.seen.append((method, self.path, body, self.headers.get("Content-Type")))
         data = json.dumps({"ok": True, "prompt_id": "p1", "path": self.path}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -116,9 +116,10 @@ class ComfyGuardTests(unittest.TestCase):
         status, _ = self.call("POST", "/prompt", {"prompt": reordered, "client_id": "raytone-models"})
         self.assertEqual(status, 200)
         self.assertEqual(len(self.upstream.seen), 1)
-        method, path, body = self.upstream.seen[0]
+        method, path, body, ctype = self.upstream.seen[0]
         self.assertEqual((method, path), ("POST", "/prompt"))
         self.assertEqual(json.loads(body)["prompt"], reordered)
+        self.assertEqual(ctype, mod.PROMPT_CONTENT_TYPE)
         self.assertEqual(self.admission.count, 1)
         # a second submission of the same approved workflow is refused (max_tasks 1)
         status, answer = self.call("POST", "/prompt", {"prompt": self.wf, "client_id": "raytone-models"})
@@ -204,8 +205,29 @@ class ComfyGuardTests(unittest.TestCase):
                 ("GET", "/view", None),
                 ("GET", "/view?filename=a.mp4&type=temp", None),
                 ("GET", "/view?filename=a.mp4&type=input", None),
+                ("GET", "/view?filename=a.mp4&subfolder=..&type=output", None),
                 ("GET", "/view?filename=a.mp4&subfolder=..&type=output&extra=1", None),
-                ("GET", "/view?subfolder=video&type=output", None)):
+                ("GET", "/view?filename=a.mp4&subfolder=video&type=output&extra=1", None),
+                ("GET", "/view?subfolder=video&type=output", None),
+                # ComfyUI's directory annotation on a filename overrides the type parameter
+                ("GET", "/view?filename=x.png%20%5Binput%5D&type=output", None),
+                ("GET", "/view?filename=x.png%20%5Btemp%5D&type=output", None),
+                ("GET", "/view?filename=x.png%20%5Boutput%5D&type=output", None),
+                ("GET", "/view?filename=x.png%20[input]&type=output", None),
+                ("GET", "/view?filename=x.png%20%5BInput%5D&type=output", None),
+                ("GET", "/view?filename=..%2Fetc%2Fpasswd&type=output", None),
+                ("GET", "/view?filename=a%2Fb.mp4&type=output", None),
+                ("GET", "/view?filename=a%5Cb.mp4&type=output", None),
+                ("GET", "/view?filename=.hidden&type=output", None),
+                ("GET", "/view?filename=..&type=output", None),
+                ("GET", "/view?filename=noext&type=output", None),
+                ("GET", "/view?filename=a.mp4&subfolder=%5Btemp%5D&type=output", None),
+                ("GET", "/view?filename=a.mp4&subfolder=..%2Fx&type=output", None),
+                ("GET", "/view?filename=a.mp4&subfolder=a%2F..%2Fb&type=output", None),
+                ("GET", "/view?filename=a.mp4&subfolder=%2Fabs&type=output", None),
+                ("GET", "/view?filename=a.mp4&subfolder=.x&type=output", None),
+                ("GET", "/view?filename=a.mp4&filename=b.mp4&type=output", None),
+                ("GET", "/view?filename=a.mp4&type=output&type=temp", None)):
             with self.subTest(f"{method} {path}"):
                 status, _ = self.call(method, path, body)
                 self.assertEqual(status, 403)
@@ -216,12 +238,61 @@ class ComfyGuardTests(unittest.TestCase):
         for path in ("/system_stats", "/object_info", "/object_info/LoraLoaderModelOnly",
                      "/object_info/MiniMaxH3SigmaShift", "/queue", "/history", "/history/p1",
                      "/history/abc-123_def", "/view?filename=pi-H3_00001.mp4&subfolder=video&type=output",
-                     "/view?filename=a.mp4"):
+                     "/view?filename=a.mp4", "/view?filename=a-b_c.1.mp4&subfolder=a/b&type=output"):
             with self.subTest(path):
                 status, answer = self.call("GET", path)
                 self.assertEqual(status, 200)
                 self.assertEqual(answer["path"], path)
-        self.assertEqual([m for m, _, _ in self.upstream.seen], ["GET"] * 10)
+        self.assertEqual([m for m, _, _, _ in self.upstream.seen], ["GET"] * 11)
+
+    def test_the_submission_comfyui_receives_is_the_checked_object_reencoded_as_utf8(self):
+        # a non-ASCII prompt: ComfyUI gets the checked object re-encoded as UTF-8 JSON with a
+        # fixed Content-Type, whatever charset the client claimed; the client's bytes are never
+        # forwarded
+        def post(wf, raw_body, header):
+            admission = mod.Admission(video.workflow_sha256(wf), 1)
+            server = mod.make_server(0, ("127.0.0.1", self.upstream.server_address[1]), admission)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", "/prompt", body=raw_body, headers={"Content-Type": header})
+                r = conn.getresponse(); r.read(); conn.close()
+                return r.status, admission
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        prompt = "小红球在木桌上弹跳。"
+        wf = video.workflow(prompt, size="480p", seconds=2, seed=7, steps=2)
+        digest = video.workflow_sha256(wf)
+        self.assertNotEqual(digest, self.digest)
+        raw = json.dumps({"prompt": wf}, ensure_ascii=False).encode("utf-8")
+        for header in ("application/json; charset=iso-8859-1", "application/json; charset=latin-1",
+                       "application/json"):
+            status, admission = post(wf, raw, header)
+            self.assertEqual((status, admission.count), (200, 1))
+        seen = [x for x in self.upstream.seen if x[0] == "POST"]
+        self.assertEqual(len(seen), 3)
+        for method, path, body, ctype in seen:
+            self.assertEqual((method, path), ("POST", "/prompt"))
+            self.assertEqual(ctype, mod.PROMPT_CONTENT_TYPE)   # the client's charset never forwarded
+            got = json.loads(body.decode("utf-8"))             # strict UTF-8, whatever was declared
+            self.assertEqual(got, {"prompt": wf})
+            self.assertEqual(mod.canonical_sha256(got["prompt"]), digest)
+            self.assertEqual(video.workflow_sha256(got["prompt"]), digest)
+            self.assertEqual(got["prompt"]["7"]["inputs"]["prompt"], prompt)
+        # a body that is not UTF-8 JSON is refused before admission, even when its Latin-1
+        # meaning would be the approved workflow
+        wf2 = video.workflow("café à côté", size="480p", seconds=2, seed=7, steps=2)
+        status, admission = post(wf2, json.dumps({"prompt": wf2}, ensure_ascii=False).encode("latin-1"),
+                                 "application/json; charset=iso-8859-1")
+        self.assertEqual((status, admission.count), (403, 0))
+        self.assertEqual(len([x for x in self.upstream.seen if x[0] == "POST"]), 3)
+        # the same workflow as UTF-8 JSON is admitted
+        status, admission = post(wf2, json.dumps({"prompt": wf2}, ensure_ascii=False).encode("utf-8"),
+                                 "application/json")
+        self.assertEqual((status, admission.count), (200, 1))
 
     def test_an_admitted_submission_counts_even_when_comfyui_is_down(self):
         server = mod.make_server(0, ("127.0.0.1", closed_port()), mod.Admission(self.digest, 1), upstream_timeout=1)
@@ -272,6 +343,8 @@ class AdapterArgsTests(unittest.TestCase):
     def test_bad_guard_arguments_exit(self):
         for argv in (["--models", self.SNAP, "--single-task", self.SHA.upper()],
                      ["--models", self.SNAP, "--single-task", "ab" * 31],
+                     ["--models", self.SNAP, "--single-task", self.SHA + "\n"],
+                     ["--models", self.SNAP, "--single-task", "x" + self.SHA],
                      ["--models", self.SNAP, "--single-task", self.SHA, "--max-tasks", "0"],
                      ["--models", self.SNAP, "--max-tasks", "1"],
                      ["--models", "/etc", "--single-task", self.SHA]):
@@ -279,7 +352,7 @@ class AdapterArgsTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     mod.parse_args(argv)
         for digest, tasks in ((self.SHA.upper(), 1), ("ab" * 31, 1), (self.SHA, 0), (self.SHA, True),
-                              (self.SHA, "1")):
+                              (self.SHA, "1"), (self.SHA + "\n", 1), (" " + self.SHA, 1)):
             with self.subTest((digest, tasks)):
                 with self.assertRaises(ValueError):
                     mod.Admission(digest, tasks)
