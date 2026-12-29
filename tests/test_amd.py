@@ -962,6 +962,33 @@ class AmdHelperTests(unittest.TestCase):
             helper._check_profile(handoff, dataclasses.replace(spec.load(amd_comfy_spec()),
                                                                args={"model-file": "x.gguf"}))
 
+    def test_execstart_refuses_a_task_the_supervisor_did_not_record(self):
+        # the ExecStart (run_argv) re-reads the permit: a permit rewritten while the instance was
+        # starting -- even one reverted before the first watch tick -- must not start a guard
+        # with a task the supervisor did not record
+        self.write_handoff3()
+        self.start(amd_comfy_spec())
+        argv = helper.run_argv("pi-h3", **self.paths)
+        self.assertEqual(argv[-4:], ["--single-task", TASK_SHA, "--max-tasks", "1"])
+        helper._RUN_LOCK_FDS.pop().close()
+        other = {"workflow_sha256": "ab" * 32, "max_tasks": 3}
+        self.write_handoff3(profile={"task": other})
+        with self.assertRaisesRegex(helper.HelperError, "task admission changed while the instance was starting"):
+            helper.run_argv("pi-h3", **self.paths)
+        # reverted to the recorded task before anyone looked: the ExecStart still starts it
+        self.write_handoff3()
+        self.assertEqual(helper.run_argv("pi-h3", **self.paths)[-4:], ["--single-task", TASK_SHA, "--max-tasks", "1"])
+        helper._RUN_LOCK_FDS.pop().close()
+        # a new generation under the new task records it and starts with it
+        helper.stop("pi-h3", **self.paths)
+        self.write_handoff3(profile={"task": other})
+        self.start(amd_comfy_spec())
+        self.assertEqual((self.run / "pi-h3.watch-task").read_text(), f"{'ab' * 32}:3")
+        argv = helper.run_argv("pi-h3", **self.paths)
+        self.assertEqual(argv[-4:], ["--single-task", "ab" * 32, "--max-tasks", "3"])
+        helper._RUN_LOCK_FDS.pop().close()
+        helper.stop("pi-h3", **self.paths)
+
     def test_schema3_profile_rules_are_engine_specific_and_schema2_is_unchanged(self):
         self.write_handoff3()
         base = json.loads(self.handoff.read_text())
@@ -1121,6 +1148,17 @@ class AmdHelperTests(unittest.TestCase):
         self.write_handoff3()
         self.assertIsNone(run_watch(max_ticks=3))
         self.assertEqual(self.calls, [])
+        # hot update while the supervisor is running (changed on a later tick, not before start)
+        self.write_handoff3()
+        def hot_digest(s):
+            self.write_handoff3(profile={"task": {"workflow_sha256": "ab" * 32, "max_tasks": 1}})
+        expect(f"the GPU permit changed the task admission; the running engine admits the task "
+               f"it was started with ({TASK_SHA}:1)", sleep=hot_digest)
+        self.write_handoff3(profile={"task": {"workflow_sha256": TASK_SHA, "max_tasks": 3}})
+        def hot_tighten(s):
+            self.write_handoff3(profile={"task": {"workflow_sha256": TASK_SHA, "max_tasks": 1}})
+        expect(f"the GPU permit changed the task admission; the running engine admits the task "
+               f"it was started with ({TASK_SHA}:3)", task=f"{TASK_SHA}:3", sleep=hot_tighten)
         # over the attributed GPU budget
         self.write_handoff3()
         expect("the instance's attributed GPU usage 3221225472 B is over the 2 GiB budget",

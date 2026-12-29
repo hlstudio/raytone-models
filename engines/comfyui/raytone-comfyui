@@ -25,6 +25,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 
 SNAPSHOT_RE = re.compile(r"^/hf/hub/models--[A-Za-z0-9_.-]+--[A-Za-z0-9_.-]+/snapshots/[0-9a-f]{40}$")
@@ -34,6 +35,9 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")        # fullmatch only: exactly 64 char
 NAME_RE = re.compile(r"[A-Za-z0-9_-]+")        # node names and ComfyUI prompt ids (uuids)
 SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")  # one file or folder name, no dots-only
 MAX_BODY = 16 * 1024 * 1024
+DRAIN_TIMEOUT = 2.0          # seconds a refused request's body may take to arrive
+DRAIN_CHUNK = 65536
+BODY_TIMEOUT = 5.0           # seconds an admitted route's request body may take to arrive
 # read-only ComfyUI routes the CLI, the instances list and the health probe call
 GET_EXACT = ("/system_stats", "/object_info", "/queue", "/history")
 GET_PREFIX = ("/object_info/", "/history/")
@@ -120,11 +124,17 @@ class Admission:
         wf = data.get("prompt")
         if not isinstance(wf, dict) or not wf:
             return False, "no workflow in the submission", None
-        if canonical_sha256(wf) != self.digest:
+        # a JSON string escape such as "\ud800" decodes to a lone surrogate: valid JSON, not
+        # Unicode text, and not encodable as UTF-8 -- refused before the digest or the count
+        try:
+            digest = canonical_sha256(wf)
+            forward = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            return False, "the workflow is not valid Unicode text", None
+        if digest != self.digest:
             return False, "the workflow is not the task the GPU permit admits", None
         # the body ComfyUI gets is this object and nothing else: re-encoded UTF-8 JSON, sent with
         # PROMPT_CONTENT_TYPE; the client's own headers and bytes are never forwarded
-        forward = json.dumps(data, ensure_ascii=False).encode("utf-8")
         with self.lock:
             if self.count >= self.max_tasks:
                 return False, (f"the GPU permit admits {self.max_tasks} task(s); the task was "
@@ -142,15 +152,19 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
 
     def _json(self, status, obj):
         body = json.dumps(obj).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass            # the client went away before reading the answer
 
     def _drain(self):
-        """Read a refused request's body (bounded) before answering, so the client gets the 403
-        instead of a reset connection while it is still sending."""
+        """Read a refused request's body (bounded in bytes and in time) before answering, so a
+        client that sent its body gets the 403 instead of a reset connection. A body that does
+        not arrive within DRAIN_TIMEOUT is abandoned: the connection is answered and closed."""
         if getattr(self, "_drained", False):
             return
         self._drained = True
@@ -158,11 +172,21 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return
-        if 0 < n <= MAX_BODY:
-            try:
-                self.rfile.read(n)
-            except OSError:
-                pass
+        if not 0 < n <= MAX_BODY:
+            return
+        deadline = time.monotonic() + DRAIN_TIMEOUT
+        try:
+            while n > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.connection.settimeout(left)
+                chunk = self.rfile.read(min(DRAIN_CHUNK, n))
+                if not chunk:
+                    break
+                n -= len(chunk)
+        except (OSError, TimeoutError):
+            pass
 
     def _deny(self, reason):
         self._drain()
@@ -181,11 +205,14 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
             return
         finally:
             conn.close()
-        self.send_response(r.status)
-        self.send_header("Content-Type", r.getheader("Content-Type") or "application/octet-stream")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(r.status)
+            self.send_header("Content-Type", r.getheader("Content-Type") or "application/octet-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass            # the client went away before reading the answer
 
     def do_GET(self):
         if not allowed_get(self.path):
@@ -205,7 +232,17 @@ class GuardHandler(http.server.BaseHTTPRequestHandler):
         if n < 0 or n > MAX_BODY:
             self._deny("request body is too large")
             return
-        body = self.rfile.read(n)
+        self.connection.settimeout(BODY_TIMEOUT)
+        try:
+            body = self.rfile.read(n)
+        except (OSError, TimeoutError):
+            self._drained = True
+            self._json(403, {"error": "the request body did not arrive"})
+            return
+        if len(body) < n:
+            self._drained = True
+            self._json(403, {"error": "the request body did not arrive"})
+            return
         self._drained = True
         ok, reason, forward = self.server.admission.submit(body)
         if not ok:

@@ -1464,10 +1464,23 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
         raise HelperError(str(e)) from None
     amd_gpu = _amd_gpu_engine(s, plat)
     handoff = None
+    task_args = []
     if amd_gpu:
         handoff = _check_gpu_permit(plat, s, handoff_path=handoff_path, hostname=hostname, now=now,
                                     handoff_opener=handoff_opener, handoff_fstat=handoff_fstat)
         _check_external(handoff, plat, proc_root=proc_root, kfd_node=kfd_node)
+        if s.engine == "comfyui":
+            # The permit is read again here; the admission the supervisor recorded when this
+            # generation started must be the one this ExecStart passes to the guard. A permit
+            # rewritten while the instance was starting -- even one reverted before the first
+            # watch tick -- must not start a guard with another task: mismatch refuses the start.
+            recorded = _read_text(_task_path(run_dir, s.id))
+            current = _task_record(handoff.profile.task)
+            if recorded != current:
+                raise HelperError(f"the GPU permit's task admission changed while the instance was starting "
+                                  f"(the supervisor recorded {recorded}, the permit now admits {current}); start it again")
+            task = dict(handoff.profile.task)
+            task_args = ["--single-task", task["workflow_sha256"], "--max-tasks", str(task["max_tasks"])]
         # Held until docker run exits (inherited across execvp) and tagged with this instance id;
         # a second GPU engine or a restart while it runs is refused by the same lock.
         _RUN_LOCK_FDS.append(_acquire_run_lock(run_lock_path, s.id))
@@ -1477,12 +1490,11 @@ def run_argv(instance_id, *, store, run_dir=RUN_DIR, cache=CACHE, systemctl=None
         # the guard in the AMD image enforces this cap on every generation request; llama-server
         # itself treats --n-predict only as its default
         argv += ["--n-predict", str(handoff.profile.max_tokens)]
-    if amd_gpu and s.engine == "comfyui":
+    if task_args:
         # the guard in the AMD image (raytone-comfyui) puts ComfyUI behind an admission proxy that
         # accepts only this workflow digest, at most max_tasks times, and refuses every other
         # submission route; a comfyui instance without the permit's task never starts
-        task = dict(handoff.profile.task)
-        argv += ["--single-task", task["workflow_sha256"], "--max-tasks", str(task["max_tasks"])]
+        argv += task_args
     return argv
 
 

@@ -13,6 +13,7 @@ import json
 import pathlib
 import socket
 import threading
+import time
 import unittest
 
 from core import video
@@ -293,6 +294,55 @@ class ComfyGuardTests(unittest.TestCase):
         status, admission = post(wf2, json.dumps({"prompt": wf2}, ensure_ascii=False).encode("utf-8"),
                                  "application/json")
         self.assertEqual((status, admission.count), (200, 1))
+
+    def test_metadata_that_is_not_unicode_text_is_refused_without_counting(self):
+        # "\ud800" is valid JSON but a lone surrogate: not Unicode text, not encodable as UTF-8
+        for name, body in (
+                ("client_id", json.dumps({"prompt": self.wf, "client_id": "\ud800"}).encode("ascii")),
+                ("workflow prompt", json.dumps({"prompt": video.workflow("\ud800", size="480p", seconds=2, seed=7, steps=2),
+                                                "client_id": "x"}).encode("ascii"))):
+            with self.subTest(name):
+                self.assertIn(b"\\ud800", body)
+                status, answer = self.call("POST", "/prompt", body)
+                self.assertEqual(status, 403)
+                self.assertIn("not valid Unicode text", answer["error"])
+        self.assertEqual(self.admission.count, 0)
+        self.assertEqual([x for x in self.upstream.seen if x[0] == "POST"], [])
+        # the connection stays usable: the approved task is still admitted afterwards
+        status, _ = self.call("POST", "/prompt", {"prompt": self.wf, "client_id": "raytone-models"})
+        self.assertEqual((status, self.admission.count), (200, 1))
+
+    def test_a_refused_request_without_its_body_does_not_hold_the_thread(self):
+        # a client that announces a body and never sends it: the 403 must come within the drain
+        # deadline, not wait for the body
+        for name, headers in (
+                ("no body", b"POST /queue HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n"),
+                ("expect continue", b"POST /queue HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 20\r\n"
+                                    b"Expect: 100-continue\r\n\r\n")):
+            with self.subTest(name):
+                t0 = time.monotonic()
+                s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+                try:
+                    s.sendall(headers)
+                    s.settimeout(8)
+                    data = b""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    elapsed = time.monotonic() - t0
+                finally:
+                    s.close()
+                self.assertIn(b"403", data)
+                self.assertLess(elapsed, 5.0)
+                self.assertGreaterEqual(elapsed, 1.0)      # it did wait, briefly, for the body
+                self.assertLess(elapsed, 4.0)              # ... but not for DRAIN_TIMEOUT + slack
+        self.assertEqual(self.admission.count, 0)
+        self.assertEqual(self.upstream.seen, [])
+        # the server still answers normally afterwards
+        status, _ = self.call("GET", "/system_stats")
+        self.assertEqual(status, 200)
 
     def test_an_admitted_submission_counts_even_when_comfyui_is_down(self):
         server = mod.make_server(0, ("127.0.0.1", closed_port()), mod.Admission(self.digest, 1), upstream_timeout=1)
