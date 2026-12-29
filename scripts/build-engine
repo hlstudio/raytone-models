@@ -15,6 +15,10 @@ case $name in
     # the gfx1151 ROCm/HIP build shares the llama.cpp context with its own Dockerfile
     dir=${2:-$here/engines/llamacpp}; dockerfile=$dir/Dockerfile.amd-gfx1151
     [ -z "${2:-}" ] || dockerfile=$dir/Dockerfile ;;
+  comfyui-amd-gfx1151)
+    # the gfx1151 ROCm/HIP ComfyUI shares the ComfyUI context and adapter with its own Dockerfile
+    dir=${2:-$here/engines/comfyui}; dockerfile=$dir/Dockerfile.amd-gfx1151
+    [ -z "${2:-}" ] || dockerfile=$dir/Dockerfile ;;
   *)
     dir=${2:-$here/engines/$name}; dockerfile=$dir/Dockerfile ;;
 esac   # an explicit DIR always means DIR/Dockerfile
@@ -31,6 +35,8 @@ build_args=()
 # RAYTONE_ROCM_BASE / RAYTONE_LLAMA_CPP_JOBS: the gfx1151 llama.cpp build's ROCM_BASE and job bound
 [ -n "${RAYTONE_ROCM_BASE:-}" ] && build_args+=(--build-arg "ROCM_BASE=$RAYTONE_ROCM_BASE")
 [ -n "${RAYTONE_LLAMA_CPP_JOBS:-}" ] && build_args+=(--build-arg "LLAMA_CPP_JOBS=$RAYTONE_LLAMA_CPP_JOBS")
+# RAYTONE_TORCH_INDEX: the PyTorch ROCm wheel index for the gfx1151 ComfyUI build (TORCH_INDEX)
+[ -n "${RAYTONE_TORCH_INDEX:-}" ] && build_args+=(--build-arg "TORCH_INDEX=$RAYTONE_TORCH_INDEX")
 file=${RAYTONE_ENGINES_FILE:-/etc/raytone-models/engines.json}
 # a directory of ours: root's docker writes the iidfile, and we can still remove it from here
 work=$(mktemp -d)

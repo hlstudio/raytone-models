@@ -222,9 +222,10 @@ ENGINES = {
         "env": {},
     },
     # video and image generation; the image is built on this machine (engines/comfyui), so it is
-    # pinned by its image ID rather than a registry digest
+    # pinned by its image ID rather than a registry digest. raytone/comfyui-amd-gfx1151 is the
+    # x86_64 ROCm build for the gfx1151 delivery (engines/comfyui/Dockerfile.amd-gfx1151).
     "comfyui": {
-        "images": ("raytone/comfyui",),
+        "images": ("raytone/comfyui", "raytone/comfyui-amd-gfx1151"),
         "local": True,
         "args": {
             "gpu-only": _flag,

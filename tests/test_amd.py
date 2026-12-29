@@ -122,9 +122,23 @@ class AmdArgvTests(unittest.TestCase):
         self.assertFalse(any(x.startswith("--device") for x in a))
 
     def test_engine_without_amd_profile_is_refused_not_nvidia_defaulted(self):
-        from tests.test_spec import comfyui
         with self.assertRaises(ValueError):
-            self.argv(comfyui(image=f"raytone/comfyui@{DIGEST}"))
+            self.argv(good(image=f"vllm/vllm-openai@{DIGEST}"))
+
+    def test_comfyui_amd_image_gets_the_amd_devices_and_its_own_entry(self):
+        s = good(engine="comfyui", image="raytone/comfyui-amd-gfx1151@" + DIGEST, model=SNAPSHOT,
+                 served_name="minimax-h3", args={}, env={})
+        a = self.argv(s)
+        self.assertIn("--device=/dev/kfd", a)
+        self.assertIn("--device=/dev/dri/renderD128", a)
+        self.assertNotIn("--device=nvidia.com/gpu=all", a)
+        self.assertFalse(any("nvidia" in x.lower() or "cuda" in x.lower() for x in a))
+        self.assertIn(DIGEST, a)
+        self.assertNotIn(f"raytone/comfyui-amd-gfx1151@{DIGEST}", a)
+        rest = a[a.index(DIGEST) + 1:]
+        self.assertEqual(rest[:5], ["raytone-comfyui", "--models", "/hf/hub/" + SNAPSHOT, "--port", "8000"])
+        # HSA_USE_SVM=0 travels in the image (Dockerfile ENV), not as a per-instance env
+        self.assertFalse(any(x.startswith("--env=HSA_") for x in a))
 
 
 class AmdPlatformExtraTests(unittest.TestCase):

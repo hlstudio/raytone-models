@@ -22,7 +22,8 @@ AMD = ROOT / "recipes/amd"
 
 class AmdSceneCpuTemplateTests(unittest.TestCase):
     def test_four_templates_cover_the_cpu_stage(self):
-        files = sorted(AMD.glob("*.json"))
+        files = [f for f in sorted(AMD.glob("*.json"))
+                 if json.loads(f.read_text(encoding="utf-8"))["components"][0]["engine"] in spec.SCENE_CPU]
         self.assertEqual(len(files), 4)
         ids = {f.stem for f in files}
         self.assertEqual(ids, {f"amd-gfx1151-{x}" for x in delivery.STAGES["s0"]})
@@ -71,12 +72,56 @@ class AmdSceneCpuTemplateTests(unittest.TestCase):
                     platform_mod.PROFILE_AMD, "x86_64", vendor="amd", arch_id="gfx1151", pci_bdf="0000:66:00.0",
                     render_node="/dev/dri/renderD128", driver="amdgpu"), policy=platform_mod.Policy(True))
             self.assertEqual((sorted(r.id for r in good), bad), (sorted(f.stem for f in AMD.glob("*.json")), []))
-            images = {"scene-cpu-amd64": {"image": "raytone/scene-cpu-amd64@sha256:" + "a" * 64}}
+            images = {"scene-cpu-amd64": {"image": "raytone/scene-cpu-amd64@sha256:" + "a" * 64},
+                      "llamacpp-amd-gfx1151": {"image": "raytone/llamacpp-amd-gfx1151@sha256:" + "b" * 64}}
             for r in good:
                 self.assertEqual(recipes.status(r, hf)["state"], "ready")
                 s, = recipes.specs(r, hf, images=images)
-                self.assertEqual(s.image, images["scene-cpu-amd64"]["image"])
-                self.assertIn(s.engine, spec.SCENE_CPU)
+                c = r.components[0]
+                self.assertEqual(s.image, images["scene-cpu-amd64" if c.engine in spec.SCENE_CPU
+                                                else "llamacpp-amd-gfx1151"]["image"])
+                if c.engine in spec.SCENE_CPU:
+                    self.assertIn(s.engine, spec.SCENE_CPU)
+                else:
+                    self.assertEqual(s.engine, "llamacpp")
+                    # the permit binds one GGUF file name without a directory: the first shard
+                    self.assertEqual(s.args["model-file"], c.args["model-file"])
+                    self.assertNotIn("/", s.args["model-file"])
+                    self.assertEqual(s.role, "chat")
+
+
+class AmdQwen4TemplateTests(unittest.TestCase):
+    """The GPU stage's first LLM template: Qwen4-35B-A3B on the llama.cpp HIP image.
+
+    The weights are unsloth's UD-Q4_K_M split GGUF (two shards); the permit profile requires the
+    model file to be a bare name, so the first shard is also linked at the snapshot root while
+    the manifest paths stay under UD-Q4_K_M/ for the recipe's include patterns."""
+
+    def test_template_matches_the_amd_delivery_and_the_hip_engine(self):
+        f = AMD / "amd-gfx1151-qwen4-35b-a3b.json"
+        r = recipes.load(json.loads(f.read_text(encoding="utf-8")))
+        self.assertEqual(r.id, "amd-gfx1151-qwen4-35b-a3b")
+        self.assertIn(r.id, delivery.AMD_IDS)
+        self.assertEqual(r.platforms, ("amd-gfx1151",))
+        self.assertEqual(len(r.components), 1)
+        self.assertEqual(r.default_model, "qwen4-35b-a3b")
+        c = r.components[0]
+        self.assertEqual((c.role, c.served_name, c.engine, c.image, c.memory_gib),
+                         ("chat", "qwen4-35b-a3b", "llamacpp", "raytone/llamacpp-amd-gfx1151@local", 56))
+        self.assertEqual((c.repo, c.revision), ("unsloth/Qwen4-35B-A3B-GGUF",
+                                                "b068eeccbecff93347583944ec4d42bca763b8ce"))
+        self.assertEqual(c.include, ("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                                     "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"))
+        self.assertEqual(c.args, {"model-file": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                                  "ctx-size": 32768, "n-gpu-layers": 99, "parallel": 1,
+                                  "batch-size": 2048, "ubatch-size": 512, "flash-attn": "auto",
+                                  "jinja": True})
+        self.assertEqual(c.env, {})
+        self.assertLessEqual(c.memory_gib, r.memory_gib)
+        # both shards are covered by the include patterns and the model-file names the first shard
+        second = c.args["model-file"].replace("00001-of-00002", "00002-of-00002")
+        self.assertTrue(any(p.endswith(second) for p in c.include))
+        self.assertTrue(any(p.endswith(c.args["model-file"]) for p in c.include))
 
 
 class AmdSceneCpuDockerfileTests(unittest.TestCase):

@@ -55,7 +55,7 @@ def _gpu_args(spec, platform):
 
 # Engines with an AMD gfx1151 (ROCm/HIP) image path. Anything else on an AMD host is refused
 # rather than falling through to the NVIDIA defaults below (CUDA flags, CDI, NGC base images).
-AMD_ENGINES = frozenset(spec_mod.SCENE_CPU | {"llamacpp"})
+AMD_ENGINES = frozenset(spec_mod.SCENE_CPU | {"llamacpp", "comfyui"})
 
 
 def docker_argv(spec, *, store, cache, user, groups, platform=None):

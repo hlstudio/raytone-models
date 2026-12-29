@@ -61,7 +61,8 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         d = pathlib.Path(self.tmp.name) / "amd"
         d.mkdir()
         (d / "Dockerfile").write_text("FROM x\n")
-        for name, arch in (("scene-cpu-amd64", "amd64"), ("llamacpp-amd-gfx1151", "x86_64")):
+        for name, arch in (("scene-cpu-amd64", "amd64"), ("llamacpp-amd-gfx1151", "x86_64"),
+                           ("comfyui-amd-gfx1151", "x86_64")):
             r = self.run_script(name, str(d))
             self.assertEqual(r.returncode, 0, r.stderr)
             rec = json.loads(self.engines.read_text())[name]
@@ -123,13 +124,43 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         self.assertIn("--build-arg LLAMA_CPP_JOBS=12", log)
         self.assertLess(log.index("--build-arg ROCM_BASE"), log.index("-f "))
 
+    def test_comfyui_amd_gfx1151_uses_its_own_dockerfile_and_torch_index_override(self):
+        r = self.run_script("comfyui-amd-gfx1151")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn(f"-f {ROOT}/engines/comfyui/Dockerfile.amd-gfx1151 -t raytone/comfyui-amd-gfx1151:local {ROOT}/engines/comfyui", log)
+        self.assertNotIn("--build-arg", log)
+        rec = json.loads(self.engines.read_text())["comfyui-amd-gfx1151"]
+        self.assertEqual((rec["platform"], rec["cpu_arch"], rec["image"]),
+                         ("amd-gfx1151", "x86_64", f"raytone/comfyui-amd-gfx1151@{ID}"))
+        # the Spark ComfyUI build is not renamed or redirected
+        self.log.unlink()
+        r = self.run_script("comfyui")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"-f {ROOT}/engines/comfyui/Dockerfile -t raytone/comfyui:local {ROOT}/engines/comfyui", self.log.read_text())
+        self.log.unlink()
+        env = dict(self.env, RAYTONE_ENGINE_BASE="docker.m.daocloud.io/library/python:3.13-slim-bookworm",
+                   RAYTONE_APT_MIRROR="https://mirrors.aliyun.com/debian",
+                   RAYTONE_PYPI_INDEX="https://mirrors.aliyun.com/pypi/simple/",
+                   RAYTONE_TORCH_INDEX="https://torch.example/rocm7.2")
+        r = subprocess.run([str(ROOT / "scripts" / "build-engine"), "comfyui-amd-gfx1151"], env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = self.log.read_text()
+        self.assertIn("--build-arg ENGINE_BASE=docker.m.daocloud.io/library/python:3.13-slim-bookworm", log)
+        self.assertIn("--build-arg APT_MIRROR=https://mirrors.aliyun.com/debian", log)
+        self.assertIn("--build-arg PYPI_INDEX=https://mirrors.aliyun.com/pypi/simple/", log)
+        self.assertIn("--build-arg TORCH_INDEX=https://torch.example/rocm7.2", log)
+        self.assertLess(log.index("--build-arg TORCH_INDEX"), log.index("-f "))
+
     def test_amd_engine_built_from_an_explicit_directory_uses_its_plain_dockerfile(self):
         d = pathlib.Path(self.tmp.name) / "ctx"
         d.mkdir()
         (d / "Dockerfile").write_text("FROM x\n")
         (d / "Dockerfile.amd64").write_text("FROM y\n")
         (d / "Dockerfile.amd-gfx1151").write_text("FROM z\n")
-        for name, record_arch in (("scene-cpu-amd64", "amd64"), ("llamacpp-amd-gfx1151", "x86_64")):
+        for name, record_arch in (("scene-cpu-amd64", "amd64"), ("llamacpp-amd-gfx1151", "x86_64"),
+                                  ("comfyui-amd-gfx1151", "x86_64")):
             if self.log.exists():
                 self.log.unlink()
             r = self.run_script(name, str(d))
