@@ -19,6 +19,10 @@ case $name in
     # the gfx1151 ROCm/HIP ComfyUI shares the ComfyUI context and adapter with its own Dockerfile
     dir=${2:-$here/engines/comfyui}; dockerfile=$dir/Dockerfile.amd-gfx1151
     [ -z "${2:-}" ] || dockerfile=$dir/Dockerfile ;;
+  acestep-amd-gfx1151)
+    # the gfx1151 ROCm/HIP ACE-Step shares the adapter with its own Dockerfile
+    dir=${2:-$here/engines/acestep}; dockerfile=$dir/Dockerfile.amd-gfx1151
+    [ -z "${2:-}" ] || dockerfile=$dir/Dockerfile ;;
   *)
     dir=${2:-$here/engines/$name}; dockerfile=$dir/Dockerfile ;;
 esac   # an explicit DIR always means DIR/Dockerfile

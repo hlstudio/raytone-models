@@ -270,9 +270,10 @@ ENGINES = {
         },
     },
     # Music generation (Ace-Step 1.5 turbo); image built on this machine.
-    # the adapter derives ACE_MODEL_ROOT from spec.model.
+    # the adapter derives ACE_MODEL_ROOT from spec.model. raytone/acestep-amd-gfx1151 is the
+    # x86_64 ROCm build for the gfx1151 delivery (engines/acestep/Dockerfile.amd-gfx1151).
     "acestep": {
-        "images": ("raytone/acestep",),
+        "images": ("raytone/acestep", "raytone/acestep-amd-gfx1151"),
         "local": True,
         "args": {},
         "env": {

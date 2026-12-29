@@ -74,7 +74,8 @@ class AmdSceneCpuTemplateTests(unittest.TestCase):
             self.assertEqual((sorted(r.id for r in good), bad), (sorted(f.stem for f in AMD.glob("*.json")), []))
             images = {"scene-cpu-amd64": {"image": "raytone/scene-cpu-amd64@sha256:" + "a" * 64},
                       "llamacpp-amd-gfx1151": {"image": "raytone/llamacpp-amd-gfx1151@sha256:" + "b" * 64},
-                      "comfyui-amd-gfx1151": {"image": "raytone/comfyui-amd-gfx1151@sha256:" + "c" * 64}}
+                      "comfyui-amd-gfx1151": {"image": "raytone/comfyui-amd-gfx1151@sha256:" + "c" * 64},
+                      "acestep-amd-gfx1151": {"image": "raytone/acestep-amd-gfx1151@sha256:" + "d" * 64}}
             for r in good:
                 self.assertEqual(recipes.status(r, hf)["state"], "ready")
                 s, = recipes.specs(r, hf, images=images)
@@ -92,7 +93,7 @@ class AmdSceneCpuTemplateTests(unittest.TestCase):
                     # share this image and each role decides how the instance is listed
                     self.assertEqual(s.role, c.role)
                     self.assertIn(s.role, ("chat", "coder", "embedding"))
-                else:
+                elif c.engine == "comfyui":
                     # the ComfyUI ROCm engine serves video and stills: the whole snapshot is the
                     # model, no per-instance args, and the role says which kind of media it makes
                     self.assertEqual((c.engine, s.engine), ("comfyui", "comfyui"))
@@ -100,8 +101,16 @@ class AmdSceneCpuTemplateTests(unittest.TestCase):
                     self.assertIn(s.role, ("video", "image"))
                     self.assertEqual(s.image, images["comfyui-amd-gfx1151"]["image"])
                     self.assertEqual(s.args, {})
-            # the AMD catalog covers every role the two GPU engines serve
-            self.assertTrue({"chat", "coder", "embedding", "video", "image"} <= {r.components[0].role for r in good},
+                else:
+                    # the ACE-Step ROCm engine serves music: the whole snapshot is the model, no
+                    # per-instance args, and the role is music
+                    self.assertEqual((c.engine, s.engine), ("acestep", "acestep"))
+                    self.assertEqual(s.role, "music")
+                    self.assertEqual(s.image, images["acestep-amd-gfx1151"]["image"])
+                    self.assertEqual(s.args, {})
+            # the AMD catalog covers every role the three GPU engines serve
+            self.assertTrue({"chat", "coder", "embedding", "video", "image", "music"}
+                            <= {r.components[0].role for r in good},
                             {r.components[0].role for r in good})
 
 
@@ -166,6 +175,37 @@ class AmdPiH3TemplateTests(unittest.TestCase):
         self.assertEqual({p.rsplit("/", 1)[-1] for p in c.include}, needed)
         self.assertEqual(len(c.include), 6)
         self.assertNotIn(video.FILES["lora"], {p.rsplit("/", 1)[-1] for p in c.include})
+
+
+class AmdAceStepTemplateTests(unittest.TestCase):
+    """The gfx1151 ace-step template: the kit-v4 Ace-Step 1.5 store on the ACE-Step ROCm image."""
+
+    def test_template_matches_the_amd_delivery_and_the_acestep_engine(self):
+        f = AMD / "amd-gfx1151-ace-step1-5.json"
+        r = recipes.load(json.loads(f.read_text(encoding="utf-8")))
+        self.assertEqual(r.id, "amd-gfx1151-ace-step1-5")
+        self.assertIn(r.id, delivery.AMD_IDS)
+        self.assertIn(r.id, {f"amd-gfx1151-{x}" for x in delivery.STAGES["s4"]})
+        self.assertEqual(r.platforms, ("amd-gfx1151",))
+        self.assertEqual(len(r.components), 1)
+        self.assertEqual(r.default_model, "ace-step1.5")
+        c = r.components[0]
+        self.assertEqual((c.role, c.served_name, c.engine, c.image, c.memory_gib),
+                         ("music", "ace-step1.5", "acestep", "raytone/acestep-amd-gfx1151@local", 16))
+        self.assertEqual((c.repo, c.revision), ("AceStep/Ace-Step1.5",
+                                                "43ddeb11a212a4efd19e4f1d6396ca70f45c7628"))
+        self.assertEqual(c.args, {})
+        self.assertEqual(c.env, {})
+        self.assertLessEqual(c.memory_gib, r.memory_gib)
+        # the kit-v4 ace-step1.5 store: 31 files, the three large weights the adapter loads and
+        # the 5Hz LM weights it keeps but does not load
+        self.assertEqual(len(c.include), 31)
+        for needed in ("acestep-v15-turbo/model.safetensors", "acestep-v15-turbo/silence_latent.pt",
+                       "vae/diffusion_pytorch_model.safetensors", "Qwen3-Embedding-0.6B/model.safetensors",
+                       "acestep-5Hz-lm-1.7B/model.safetensors"):
+            self.assertIn(needed, c.include)
+        # the adapter loads the three weights and the silence latent; the 5Hz LM stays unused
+        self.assertEqual(len(set(c.include)), 31)
 
 
 class AmdSceneCpuDockerfileTests(unittest.TestCase):

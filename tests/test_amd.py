@@ -25,6 +25,8 @@ from tests.test_store import SHA, put
 AMD_IMG = f"raytone/llamacpp-amd-gfx1151@{DIGEST}"
 CPU_IMG = f"raytone/scene-cpu-amd64@{DIGEST}"
 COMFY_IMG = f"raytone/comfyui-amd-gfx1151@{DIGEST}"
+ACESTEP_IMG = f"raytone/acestep-amd-gfx1151@{DIGEST}"
+ACESTEP = "models--AceStep--Ace-Step1.5/snapshots/" + "4" * 40
 TASK_SHA = "0123456789abcdef" * 4     # the one admitted workflow digest a comfyui permit names
 
 
@@ -47,6 +49,13 @@ def amd_cpu_spec(**over):
 def amd_comfy_spec(**over):
     d = {"id": "pi-h3", "engine": "comfyui", "image": COMFY_IMG, "model": H3, "served_name": "pi-h3",
          "port": 18010, "args": {}, "env": {}, "memory_gib": 50}
+    d.update(over)
+    return good(**d)
+
+
+def amd_acestep_spec(**over):
+    d = {"id": "ace-step1-5", "engine": "acestep", "image": ACESTEP_IMG, "model": ACESTEP,
+         "served_name": "ace-step1.5", "port": 18012, "args": {}, "env": {}, "memory_gib": 16}
     d.update(over)
     return good(**d)
 
@@ -150,6 +159,22 @@ class AmdArgvTests(unittest.TestCase):
         # HSA_USE_SVM=0 travels in the image (Dockerfile ENV), not as a per-instance env
         self.assertFalse(any(x.startswith("--env=HSA_") for x in a))
 
+    def test_acestep_amd_image_gets_the_amd_devices_and_its_own_entry(self):
+        s = good(engine="acestep", image="raytone/acestep-amd-gfx1151@" + DIGEST, model=ACESTEP,
+                 served_name="ace-step1.5", args={}, env={}, memory_gib=16)
+        a = self.argv(s)
+        self.assertIn("--device=/dev/kfd", a)
+        self.assertIn("--device=/dev/dri/renderD128", a)
+        self.assertNotIn("--device=nvidia.com/gpu=all", a)
+        self.assertIn(DIGEST, a)
+        self.assertNotIn(f"raytone/acestep-amd-gfx1151@{DIGEST}", a)
+        # ace_server reads ACE_* env (no CLI args); the ROCm/HIP switch HSA_USE_SVM=0 is in the image
+        for env in ("--env=ACE_PORT=8000", "--env=ACE_MODEL_ROOT=/hf/hub/" + ACESTEP, "--env=ACE_DEVICE=cuda:0"):
+            self.assertIn(env, a)
+        self.assertFalse(any(x.startswith("--env=HSA_") for x in a))
+        rest = a[a.index(DIGEST) + 1:]
+        self.assertEqual(rest, ["python3", "/app/ace_server.py"])
+
     def test_llamacpp_embedding_arguments_reach_the_server(self):
         """EmbeddingGemma-2 runs on the AMD llama.cpp image with --embedding (the embeddings
         endpoint only); pooling and normalisation are optional overrides of the model's own
@@ -228,15 +253,17 @@ class AmdHelperTests(unittest.TestCase):
         (self.store / "hub" / GGUF).mkdir(parents=True)
         (self.store / "hub" / SNAPSHOT).mkdir(parents=True)
         (self.store / "hub" / H3).mkdir(parents=True)
+        (self.store / "hub" / ACESTEP).mkdir(parents=True)
         self.kfd = t / "kfd"; self.kfd.write_text(""); os.chmod(self.kfd, 0o666)
         self.render = t / "renderD128"; self.render.write_text(""); os.chmod(self.render, 0o666)
         self.plat = amd_platform(self.render)
         self.images = {"raytone/llamacpp-amd-gfx1151": AMD_IMG, "raytone/scene-cpu-amd64": CPU_IMG,
-                       "raytone/comfyui-amd-gfx1151": COMFY_IMG}
+                       "raytone/comfyui-amd-gfx1151": COMFY_IMG, "raytone/acestep-amd-gfx1151": ACESTEP_IMG}
         self.entries = {
             "raytone/llamacpp-amd-gfx1151": {"image": AMD_IMG, "platform": "amd-gfx1151", "cpu_arch": "x86_64"},
             "raytone/scene-cpu-amd64": {"image": CPU_IMG, "platform": "amd-gfx1151", "cpu_arch": "amd64"},
             "raytone/comfyui-amd-gfx1151": {"image": COMFY_IMG, "platform": "amd-gfx1151", "cpu_arch": "x86_64"},
+            "raytone/acestep-amd-gfx1151": {"image": ACESTEP_IMG, "platform": "amd-gfx1151", "cpu_arch": "x86_64"},
         }
         self.calls = []
         self.chowned = []
@@ -1035,6 +1062,113 @@ class AmdHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(helper.HelperError, r"\(engine comfyui\) takes no model-file"):
             helper._check_profile(handoff, dataclasses.replace(spec.load(amd_comfy_spec()),
                                                                args={"model-file": "x.gguf"}))
+
+    def acestep_profile(self, **over):
+        """A schema 3/4 acestep profile: no model file, no token cap, no args, no task."""
+        d = {"engine": "acestep", "image": ACESTEP_IMG, "snapshot": ACESTEP, "model_file": None,
+             "args": {}, "memory_gib": 16, "max_tokens": None, **self.BUDGET}
+        d.update(over)
+        return d
+
+    def test_schema3_acestep_profile_admits_only_the_pinned_acestep_instance(self):
+        # leftovers of earlier generations of the same id (a llama.cpp cap, a comfyui task) are
+        # cleared on start: acestep has neither
+        self.run.mkdir(parents=True, exist_ok=True)
+        (self.run / "ace-step1-5.watch-cap").write_text("64")
+        (self.run / "ace-step1-5.watch-task").write_text(f"{TASK_SHA}:1")
+        # bad schema 3 shapes: acestep names no model file, no token cap, no args and no task
+        for name, prof in (
+                ("model_file", self.acestep_profile(model_file="x.gguf")),
+                ("max_tokens", self.acestep_profile(max_tokens=64)),
+                ("args", self.acestep_profile(args={"gpu-only": True})),
+                ("task", self.acestep_profile(task={"workflow_sha256": TASK_SHA, "max_tasks": 1}))):
+            with self.subTest(name):
+                self.write_handoff3(profile=prof, profile_id="ace-step1-5")
+                with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
+                    self.start(amd_acestep_spec())
+        self.assertEqual(self.calls, [])
+        self.write_handoff3(profile=self.acestep_profile(), profile_id="ace-step1-5")
+        self.start(amd_acestep_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@ace-step1-5.service"])
+        self.assertFalse((self.run / "ace-step1-5.watch-cap").exists())
+        self.assertFalse((self.run / "ace-step1-5.watch-task").exists())
+        self.assertTrue((self.run / "ace-step1-5.watch-token").exists())
+        self.assertEqual(self.watchers[-1][0], "ace-step1-5")
+        argv = helper.run_argv("ace-step1-5", **self.paths)
+        self.assertIn("--device=/dev/kfd", argv)
+        self.assertIn(f"--device={self.render}", argv)
+        self.assertEqual(argv[argv.index(ACESTEP_IMG.split("@")[1]) + 1:], [
+            "python3", "/app/ace_server.py"])
+        self.assertIn("--env=ACE_MODEL_ROOT=/hf/hub/" + ACESTEP, argv)
+        self.assertNotIn("--n-predict", argv)
+        self.assertNotIn("--single-task", argv)
+        helper._RUN_LOCK_FDS.pop().close()      # the ExecStart run lock ended (nobody exec'd docker)
+        self.assertTrue(helper.stop("ace-step1-5", **self.paths))
+        self.assertFalse((self.run / "instances" / "ace-step1-5.json").exists())
+        # the same permit does not admit looser or different instances
+        for name, spec_over, regex in (
+                ("memory", dict(memory_gib=17), r"memory_gib 17 is outside the GPU permit ace-step1-5 \(max 16\)"),
+                ("snapshot", dict(model=SNAPSHOT), r"for snapshot " + ACESTEP),
+                ("env", dict(env={"ACE_DEVICE": "cpu"}), r"does not allow instance env: ACE_DEVICE"),
+                ("engine", dict(id="pi-h3", memory_gib=16), r"the GPU permit ace-step1-5 is for engine acestep, not comfyui")):
+            with self.subTest(name):
+                before = list(self.calls)
+                with self.assertRaisesRegex(helper.HelperError, regex):
+                    self.start(amd_comfy_spec(**spec_over) if name == "engine" else amd_acestep_spec(**spec_over))
+                self.assertEqual(self.calls, before)
+        # an acestep instance carrying a model-file or arguments (not reachable through
+        # spec.load) is refused by the engine's profile rules
+        handoff = helper.load_handoff(self.handoff, fstat=root_fstat())
+        with self.assertRaisesRegex(helper.HelperError, r"\(engine acestep\) takes no model-file"):
+            helper._check_profile(handoff, dataclasses.replace(spec.load(amd_acestep_spec()),
+                                                               args={"model-file": "x.gguf"}))
+        with self.assertRaisesRegex(helper.HelperError, r"args outside the GPU permit ace-step1-5: gpu-only"):
+            helper._check_profile(handoff, dataclasses.replace(spec.load(amd_acestep_spec()), args={"gpu-only": True}))
+
+    def test_schema4_catalog_with_acestep_selects_the_music_profile(self):
+        probe, comfy = self.schema4_profiles()
+        acestep = self.acestep_profile()
+        self.write_handoff4([("qwen3-probe", probe), ("pi-h3", comfy), ("ace-step1-5", acestep)])
+        handoff = helper.load_handoff(self.handoff, fstat=root_fstat())
+        self.assertEqual([pid for pid, _ in handoff.profiles], ["ace-step1-5", "pi-h3", "qwen3-probe"])
+        # each engine is admitted by its own profile: the acestep one records no cap and no task
+        self.start(amd_acestep_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@ace-step1-5.service"])
+        self.assertFalse((self.run / "ace-step1-5.watch-cap").exists())
+        self.assertFalse((self.run / "ace-step1-5.watch-task").exists())
+        argv = helper.run_argv("ace-step1-5", **self.paths)
+        self.assertNotIn("--n-predict", argv)
+        self.assertNotIn("--single-task", argv)
+        helper._RUN_LOCK_FDS.pop().close()
+        helper.stop("ace-step1-5", **self.paths)
+        self.calls.clear()
+        self.start(amd_gpu_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@qwen38-27b.service"])
+        self.assertEqual((self.run / "qwen38-27b.watch-cap").read_text(), "64")
+        helper.stop("qwen38-27b", **self.paths)
+        self.calls.clear()
+        self.start(amd_comfy_spec())
+        self.assertEqual(self.calls[-1], ["start", "raytone-engine@pi-h3.service"])
+        self.assertEqual((self.run / "pi-h3.watch-task").read_text(), f"{TASK_SHA}:1")
+        helper.stop("pi-h3", **self.paths)
+        # two acestep profiles that both admit the instance: an ambiguous catalog is refused
+        self.calls.clear()
+        self.write_handoff4([("acestep-a", acestep), ("acestep-b", {**acestep, "memory_gib": 32})])
+        with self.assertRaisesRegex(helper.HelperError,
+                                    r"the GPU permit is ambiguous: profiles acestep-a, acestep-b all admit this instance"):
+            self.start(amd_acestep_spec())
+        self.assertEqual(self.calls, [])
+        # malformed acestep catalog profiles: a task, a model file, a token cap or args never loads
+        for name, prof in (
+                ("task", {**acestep, "task": {"workflow_sha256": TASK_SHA, "max_tasks": 1}}),
+                ("model_file", {**acestep, "model_file": "x.gguf"}),
+                ("max_tokens", {**acestep, "max_tokens": 64}),
+                ("args", {**acestep, "args": {"gpu-only": True}})):
+            with self.subTest(name):
+                self.write_handoff4([("ace-step1-5", prof)])
+                with self.assertRaisesRegex(helper.HelperError, "no valid GPU permit record"):
+                    self.start(amd_acestep_spec())
+        self.assertEqual(self.calls, [])
 
     def test_execstart_refuses_a_task_the_supervisor_did_not_record(self):
         # the ExecStart (run_argv) re-reads the permit: a permit rewritten while the instance was
@@ -1898,6 +2032,21 @@ class AmdHelperTests(unittest.TestCase):
         finally:
             os.chmod(self.proc / "800" / "fd", 0o755)
         self.assertIsNone(helper.instance_gpu_usage(self.plat, proc_root=self.proc / "missing"))
+        # a readlink ENOENT whose link still exists is a race (the descriptor number reused
+        # meanwhile, as seen with gVisor sentries here): it is read again, never taken as an
+        # unattributable client, so the attributed usage stays the engine's client
+        real_readlink = os.readlink
+        calls = []
+
+        def raced(fd):
+            calls.append(str(fd))
+            if str(fd) == str(self.proc / "801" / "fd" / "3") and calls.count(str(fd)) == 1:
+                raise FileNotFoundError(fd)
+            return real_readlink(fd)
+        with patch.object(helper.os, "readlink", side_effect=raced):
+            self.assertEqual(helper.instance_gpu_usage(self.plat, proc_root=self.proc, allowed=allowed),
+                             614400 * 1024)
+        self.assertEqual(calls.count(str(self.proc / "801" / "fd" / "3")), 2)
         # the allowed pid changed identity: unattributable, never zero (last, so it masks nothing)
         self.fake_proc(23352, "strata", ["/opt/strata/bin/strata"], uid=0, fds=["/dev/dri/renderD128"],
                        fdinfo={"3": fdinfo(41, 33554432)})
@@ -2445,6 +2594,43 @@ class AmdHelperTests(unittest.TestCase):
         with patch.object(helper.os, "readlink", side_effect=FileNotFoundError("boom")):
             with self.assertRaisesRegex(helper.HelperError, "cannot read fd link"):
                 helper.device_holders([str(self.kfd)], self.proc)
+        # a readlink ENOENT whose link still exists can be a race (the descriptor number was
+        # reused between the listing and the read, as with gVisor sentries here): the link is
+        # read again, and a transient failure gives the real target of the reused descriptor
+        for pid in (30, 31):
+            shutil.rmtree(self.proc / str(pid), ignore_errors=True)
+        real_readlink = os.readlink
+        self.fake_proc(32, "worker3", ["worker3"], fds=[str(self.kfd)])
+        seen = []
+
+        def reused(fd):
+            seen.append(str(fd))
+            if str(fd) == str(self.proc / "32" / "fd" / "3") and seen.count(str(fd)) == 1:
+                raise FileNotFoundError(fd)      # the old descriptor closed, a new one took its number
+            return real_readlink(fd)
+        with patch.object(helper.os, "readlink", side_effect=reused):
+            got = helper.device_holders([str(self.kfd), str(self.render)], self.proc)
+        self.assertEqual([(h["pid"], h["device"]) for h in got], [(32, str(self.kfd))])
+        self.assertEqual(seen.count(str(self.proc / "32" / "fd" / "3")), 2)   # one retry was enough
+        # the retried link is a harmless one: not a holder, and the scan does not refuse
+        self.fake_proc(33, "worker4", ["worker4"], fds=["/dev/null"])
+        seen.clear()
+
+        def reused_harmless(fd):
+            seen.append(str(fd))
+            if "/33/" in str(fd):
+                return "/dev/null" if seen.count(str(fd)) > 1 else (_ for _ in ()).throw(FileNotFoundError(fd))
+            return real_readlink(fd)
+        with patch.object(helper.os, "readlink", side_effect=reused_harmless):
+            got = helper.device_holders([str(self.kfd)], self.proc)
+        self.assertEqual([(h["pid"], h["device"]) for h in got], [(32, str(self.kfd))])
+        self.assertEqual(seen.count(str(self.proc / "33" / "fd" / "3")), 2)
+        # a link that reads unreadable while it still exists on every attempt refuses
+        shutil.rmtree(self.proc / "32")
+        with patch.object(helper.os, "readlink", side_effect=FileNotFoundError("boom")) as rl:
+            with self.assertRaisesRegex(helper.HelperError, "cannot read fd link"):
+                helper.device_holders([str(self.kfd)], self.proc)
+        self.assertEqual(rl.call_count, 3)       # worker4's fd: 3 attempts, then the scan refuses
 
     def test_device_holders_match_only_the_selected_nodes(self):
         self.fake_proc(20, "strata-host", ["strata-host"], fds=[str(self.kfd), "/dev/null"])

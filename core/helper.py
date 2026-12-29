@@ -158,7 +158,10 @@ HANDOFF_MODES = ("shared-probe", "exclusive", "workstation")
 # names the one workflow (sha256 of its canonical JSON, core/video.workflow_sha256) the engine's
 # guard accepts and how many submissions it may take.  The helper passes both to the AMD image's
 # raytone-comfyui guard (--single-task/--max-tasks), which admits exactly that workflow and
-# refuses every other submission route; nothing else can reach ComfyUI's /prompt.
+# refuses every other submission route; nothing else can reach ComfyUI's /prompt.  acestep has
+# neither a model file nor a token-capped server nor a task admission: its model_file and
+# max_tokens are null, it takes no arguments and no task, and its runs are bounded by the
+# profile's budgets, floors and deadline like every other GPU profile.
 #
 # Schema 4 is the catalog permit: "profiles" is a list of the schema 3 profile shape, each with
 # its own unique "profile_id".  One root file covers several models of a workstation; an instance
@@ -174,7 +177,7 @@ HANDOFF_MODES = ("shared-probe", "exclusive", "workstation")
 # budget/floors and the deadline supervisor are kept.  A workstation record names no
 # external_identities.  Schema 2 keeps its original two modes; schemas 3 and 4 may be
 # workstation records.
-PROFILE_ENGINES = ("llamacpp", "comfyui")
+PROFILE_ENGINES = ("llamacpp", "comfyui", "acestep")
 TASK_KEYS = ("workflow_sha256", "max_tasks")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")          # a full digest: exactly 64 chars, no newline
 
@@ -199,10 +202,11 @@ class HandoffProfile:
     GTT increment over the pre-start reading, GTT free floor, host MemAvailable floor and the hard
     deadline from start.  An instance is admitted only when it is the same engine (schema 3),
     image and snapshot and its arguments are no looser.  engine is None in a schema 2 record
-    (the original llamacpp-only rules); a schema 3 record names its engine, and a comfyui profile
-    has model_file None and max_tokens None (no model file arg, no token cap to enforce) and names
-    one admitted task: its workflow sha256 and the submission count (task is a sorted tuple of
-    the task's fields; empty for llamacpp)."""
+    (the original llamacpp-only rules); a schema 3 record names its engine, and a comfyui or
+    acestep profile has model_file None and max_tokens None (no model file arg, no token cap
+    to enforce) and takes no arguments.  A comfyui profile names one admitted task: its
+    workflow sha256 and the submission count (task is a sorted tuple of the task's fields;
+    empty for llamacpp and acestep)."""
     engine: str                 # None in schema 2; a PROFILE_ENGINES member in schema 3
     image: str
     snapshot: str
@@ -280,6 +284,12 @@ def _handoff_profile(raw, schema=HANDOFF_SCHEMA):
         if not (isinstance(max_tasks, int) and not isinstance(max_tasks, bool) and max_tasks > 0):
             return None
         task = (("max_tasks", max_tasks), ("workflow_sha256", digest))
+    elif named_engine and engine == "acestep":
+        # acestep has no model-file argument, no token-capped server and no task admission:
+        # both fields are null, the profile carries no arguments and no task field.  Its runs
+        # are bounded by the profile's budgets, floors and deadline.
+        if model_file is not None or max_tokens is not None or args or "task" in raw:
+            return None
     else:
         # schema 2 (llamacpp only) and schema 3 llamacpp: one root-level GGUF name, a positive
         # generation cap the in-image guard enforces; no task admission (and a task field is
@@ -497,6 +507,39 @@ def external_gpu_users(proc_root="/proc", *, exclude=()):
     return out
 
 
+FD_LINK_ATTEMPTS = 3        # re-reads of an fd link whose readlink raced with the number being reused
+FD_LINK_PAUSE_S = 0.02
+
+
+def _fd_link_target(fd, proc_dir):
+    """The target of a /proc/<pid>/fd/<n> link, or None when the descriptor is closed meanwhile.
+    A readlink ENOENT can be a race: the descriptor is closed and its number reused between the
+    directory listing and the read (lstat still sees a link), as observed on this host with
+    gVisor sentry processes' fd tables.  The link is read again a bounded number of times; a
+    link that still exists and still cannot be read refuses (the scan is inconclusive), and
+    only the link ITSELF disappearing (lstat ENOENT, never following the link) proves the
+    descriptor was closed.  A process that exited meanwhile (proc_dir gone) yields None too."""
+    for attempt in range(FD_LINK_ATTEMPTS):
+        try:
+            return os.readlink(fd)
+        except FileNotFoundError:
+            try:
+                os.lstat(fd)
+            except FileNotFoundError:
+                return None
+            except OSError as e:
+                raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
+            if attempt + 1 < FD_LINK_ATTEMPTS:
+                time.sleep(FD_LINK_PAUSE_S)
+                continue
+            raise HelperError(f"cannot read fd link {fd} to verify device holders") from None
+        except OSError as e:
+            if proc_dir.exists():
+                raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
+            return None
+    return None
+
+
 def device_holders(devices, proc_root="/proc", *, exclude=(), allowed=None):
     """Processes that have one of the selected device nodes open.  Running as root the helper can
     read every /proc/<pid>/fd; a process whose fd table cannot be read (and that has not simply
@@ -532,23 +575,9 @@ def device_holders(devices, proc_root="/proc", *, exclude=(), allowed=None):
                 raise HelperError(f"cannot read {fd_dir} to verify device holders") from None
             continue
         for fd in fds:
-            try:
-                target = os.readlink(fd)
-            except FileNotFoundError:
-                # Only the link ITSELF disappearing (lstat ENOENT, never following the link)
-                # proves the descriptor was closed meanwhile; a link that still exists but
-                # cannot be read makes the scan inconclusive.
-                try:
-                    os.lstat(fd)
-                except FileNotFoundError:
-                    continue
-                except OSError as e:
-                    raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
-                raise HelperError(f"cannot read fd link {fd} to verify device holders") from None
-            except OSError as e:
-                if d.exists():
-                    raise HelperError(f"cannot read fd link {fd} to verify device holders: {e}") from None
-                continue
+            target = _fd_link_target(fd, d)
+            if target is None:
+                continue                   # the descriptor was closed meanwhile (or the process exited)
             if target in targets:
                 ident = allowed.get(int(d.name))
                 if ident is not None:
@@ -602,8 +631,9 @@ def _check_profile_one(profile_id, p, s):
     must be equal), no instance env, and a memory cap no larger than the permit's (no cap is not
     stricter).  A profile naming an engine is admitted only for that engine, on an image the
     engine's spec allows; a llamacpp profile binds its root-level GGUF file name and generation
-    cap, a comfyui profile has no model-file and no token cap (the instance must therefore carry
-    neither a model-file argument nor arguments at all, since the profile carries none)."""
+    cap, a comfyui or acestep profile has no model-file and no token cap (the instance must
+    therefore carry neither a model-file argument nor arguments at all, since the profile
+    carries none)."""
     if p.engine is not None:
         if p.engine != s.engine:
             raise HelperError(f"the GPU permit {profile_id} is for engine {p.engine}, not {s.engine}")
@@ -1021,18 +1051,10 @@ def instance_gpu_usage(platform, *, proc_root="/proc", allowed=None):
             continue
         for fd in fds:
             try:
-                target = os.readlink(fd)
-            except FileNotFoundError:
-                try:
-                    os.lstat(fd)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    return None
+                target = _fd_link_target(fd, d)
+            except HelperError:
                 return None
-            except OSError:
-                if d.exists():
-                    return None
+            if target is None:
                 continue
             if not target.startswith("/dev/dri/"):
                 continue
