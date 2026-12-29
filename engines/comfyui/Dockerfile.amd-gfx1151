@@ -25,14 +25,15 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false \
     HSA_USE_SVM=0 PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# git: ComfyUI checkout at build time; libglib2.0-0/libgomp1: pyav/torch OpenMP runtimes
+# git: ComfyUI checkout at build time; libglib2.0-0/libgomp1: pyav/torch OpenMP runtimes;
+# libatomic1: the ROCm torch libraries' 16-byte atomics (import torch fails without it on slim)
 RUN set -eu; \
     if [ "$APT_MIRROR" != "http://deb.debian.org/debian" ]; then \
       sed -i "s|http://deb.debian.org/debian|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources; \
       grep -qF "$APT_MIRROR" /etc/apt/sources.list.d/debian.sources && ! grep -qF deb.debian.org /etc/apt/sources.list.d/debian.sources \
         || { echo "APT_MIRROR did not replace the base image's Debian sources" >&2; exit 1; }; \
     fi; \
-    apt-get update && apt-get install -y --no-install-recommends git ca-certificates libglib2.0-0 libgomp1 \
+    apt-get update && apt-get install -y --no-install-recommends git ca-certificates libglib2.0-0 libgomp1 libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 
 RUN git clone https://github.com/Comfy-Org/ComfyUI.git /opt/ComfyUI \

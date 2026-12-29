@@ -60,6 +60,8 @@ class ComfyuiAmdDockerfileTests(unittest.TestCase):
         self.assertIn("import comfy_kitchen", self.live)
         self.assertIn("--network=none /usr/local/bin/python3 -c", self.live)
         self.assertIn("pip check", self.live)
+        # the ROCm torch libraries need libatomic (import torch fails on the slim base without it)
+        self.assertIn("libgomp1 libatomic1", self.live)
 
     def test_the_shared_adapter_and_platform_label(self):
         self.assertIn("COPY raytone-comfyui /usr/local/bin/raytone-comfyui", self.live)
