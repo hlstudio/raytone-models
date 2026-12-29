@@ -10,7 +10,7 @@
     "memory_gib": 56,
     "disk_gib": 36
   },
-  "source": "unsloth/Qwen4-35B-A3B-GGUF at b068eeccbecff93347583944ec4d42bca763b8ce, UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf (sha256 d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433) and -00002-of-00002.gguf (sha256 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4); GGUF metadata general.architecture=qwen4exp. Engine raytone/llamacpp-amd-gfx1151 (llama.cpp b11221, GGML_HIP gfx1151) built on this machine.",
+  "source": "unsloth/Qwen4-35B-A3B-GGUF at b068eeccbecff93347583944ec4d42bca763b8ce, UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf (sha256 d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433) and -00002-of-00002.gguf (sha256 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4); GGUF metadata general.architecture=qwen4exp. Engine raytone/llamacpp-amd-gfx1151 (llama.cpp v1.2.0 / b13368, GGML_HIP gfx1151) built on this machine; v1.2.0 is required for Qwen4's qwen4 pre-tokenizer.",
   "components": [
     {
       "role": "chat",
