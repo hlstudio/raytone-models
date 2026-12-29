@@ -37,6 +37,8 @@ build_args=()
 [ -n "${RAYTONE_LLAMA_CPP_JOBS:-}" ] && build_args+=(--build-arg "LLAMA_CPP_JOBS=$RAYTONE_LLAMA_CPP_JOBS")
 # RAYTONE_TORCH_INDEX: the PyTorch ROCm wheel index for the gfx1151 ComfyUI build (TORCH_INDEX)
 [ -n "${RAYTONE_TORCH_INDEX:-}" ] && build_args+=(--build-arg "TORCH_INDEX=$RAYTONE_TORCH_INDEX")
+# RAYTONE_COMFYUI_URL: a git mirror for the ComfyUI checkout when github.com is unreachable (COMFYUI_URL)
+[ -n "${RAYTONE_COMFYUI_URL:-}" ] && build_args+=(--build-arg "COMFYUI_URL=$RAYTONE_COMFYUI_URL")
 file=${RAYTONE_ENGINES_FILE:-/etc/raytone-models/engines.json}
 # a directory of ours: root's docker writes the iidfile, and we can still remove it from here
 work=$(mktemp -d)

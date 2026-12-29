@@ -142,7 +142,8 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         env = dict(self.env, RAYTONE_ENGINE_BASE="docker.m.daocloud.io/library/python:3.13-slim-bookworm",
                    RAYTONE_APT_MIRROR="https://mirrors.aliyun.com/debian",
                    RAYTONE_PYPI_INDEX="https://mirrors.aliyun.com/pypi/simple/",
-                   RAYTONE_TORCH_INDEX="https://torch.example/rocm7.2")
+                   RAYTONE_TORCH_INDEX="https://torch.example/rocm7.2",
+                   RAYTONE_COMFYUI_URL="https://ghproxy.net/https://github.com/Comfy-Org/ComfyUI.git")
         r = subprocess.run([str(ROOT / "scripts" / "build-engine"), "comfyui-amd-gfx1151"], env=env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -152,6 +153,8 @@ while [ $# -gt 0 ]; do [ "$1" = --iidfile ] && echo -n {ID} > "$2"; shift; done
         self.assertIn("--build-arg PYPI_INDEX=https://mirrors.aliyun.com/pypi/simple/", log)
         self.assertIn("--build-arg TORCH_INDEX=https://torch.example/rocm7.2", log)
         self.assertLess(log.index("--build-arg TORCH_INDEX"), log.index("-f "))
+        self.assertIn("--build-arg COMFYUI_URL=https://ghproxy.net/https://github.com/Comfy-Org/ComfyUI.git", log)
+        self.assertLess(log.index("--build-arg COMFYUI_URL"), log.index("-f "))
 
     def test_amd_engine_built_from_an_explicit_directory_uses_its_plain_dockerfile(self):
         d = pathlib.Path(self.tmp.name) / "ctx"

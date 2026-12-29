@@ -40,6 +40,9 @@ class ComfyuiAmdDockerfileTests(unittest.TestCase):
         self.assertIsNotNone(spark)
         self.assertEqual(commit.group(1), spark.group(1))
         self.assertIn("git -C /opt/ComfyUI checkout --detach \"$COMFYUI_COMMIT\"", self.live)
+        # a mirror (GitHub proxy) may replace github.com; the commit check stays
+        self.assertIn("ARG COMFYUI_URL=https://github.com/Comfy-Org/ComfyUI.git", self.live)
+        self.assertIn('git clone "$COMFYUI_URL" /opt/ComfyUI', self.live)
         self.assertIn('test "$(git -C /opt/ComfyUI rev-parse HEAD)" = "$COMFYUI_COMMIT"', self.live)
 
     def test_torch_comes_from_the_rocm_wheels_not_the_requirements_pins(self):

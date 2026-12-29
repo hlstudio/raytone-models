@@ -18,6 +18,9 @@ ARG TORCHVISION_VERSION=0.28.0+rocm7.2
 ARG TORCHAUDIO_VERSION=2.11.0+rocm7.2
 # v0.37.0: native MiniMax H3 nodes (same ComfyUI commit as the Spark image)
 ARG COMFYUI_COMMIT=73c9bad4d21e7addbe1d13bc92eee0f1431b017d
+# COMFYUI_URL may name a git mirror (e.g. a GitHub proxy) when github.com is unreachable from the
+# build host; the checked-out commit is still verified against COMFYUI_COMMIT below.
+ARG COMFYUI_URL=https://github.com/Comfy-Org/ComfyUI.git
 
 # HSA_USE_SVM=0: the gfx1151 unified-memory fix (disables shared virtual memory so the GPU does
 # not thrash on system RAM); it is the measured runtime setting for this hardware.
@@ -36,7 +39,7 @@ RUN set -eu; \
     apt-get update && apt-get install -y --no-install-recommends git ca-certificates libglib2.0-0 libgomp1 libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 
-RUN git clone https://github.com/Comfy-Org/ComfyUI.git /opt/ComfyUI \
+RUN git clone "$COMFYUI_URL" /opt/ComfyUI \
  && git -C /opt/ComfyUI checkout --detach "$COMFYUI_COMMIT" \
  && test "$(git -C /opt/ComfyUI rev-parse HEAD)" = "$COMFYUI_COMMIT" \
  && rm -rf /opt/ComfyUI/.git
