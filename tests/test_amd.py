@@ -149,6 +149,23 @@ class AmdArgvTests(unittest.TestCase):
         # HSA_USE_SVM=0 travels in the image (Dockerfile ENV), not as a per-instance env
         self.assertFalse(any(x.startswith("--env=HSA_") for x in a))
 
+    def test_llamacpp_embedding_arguments_reach_the_server(self):
+        """EmbeddingGemma-2 runs on the AMD llama.cpp image with --embedding (the embeddings
+        endpoint only); pooling and normalisation are optional overrides of the model's own
+        GGUF pooling_type=1 (mean) and llama-server's L2 default --embd-normalize 2."""
+        a = self.argv(amd_gpu_spec(args={"model-file": "embeddinggemma-2-BF16.gguf", "ctx-size": 8192,
+                                         "n-gpu-layers": 99, "embedding": True, "pooling": "mean",
+                                         "embd-normalize": 2}))
+        self.assertEqual(a[a.index("--metrics") + 1:],
+                         ["--ctx-size", "8192", "--embd-normalize", "2", "--embedding", "--n-gpu-layers", "99",
+                          "--pooling", "mean"])
+        base = {"model-file": "embeddinggemma-2-BF16.gguf"}
+        for why, bad in (("embedding off", {"embedding": False}), ("embedding text", {"embedding": "on"}),
+                         ("unknown pooling", {"pooling": "avg"}), ("normalise too large", {"embd-normalize": 3}),
+                         ("normalise flag", {"embd-normalize": True}), ("normalise negative", {"embd-normalize": -2})):
+            with self.assertRaises(spec.SpecError, msg=why):
+                spec.load(amd_gpu_spec(args={**base, **bad}))
+
 
 class AmdPlatformExtraTests(unittest.TestCase):
     def test_inspect_image_reports_linux_amd64_or_refuses(self):

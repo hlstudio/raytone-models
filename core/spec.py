@@ -218,6 +218,12 @@ ENGINES = {
             "reasoning-format": _choice("none", "deepseek", "auto"),
             "jinja": _flag,
             "no-mmap": _flag,
+            # embedding models (EmbeddingGemma-2 GGUF): --embedding turns the server into the
+            # embeddings endpoint; pooling and normalisation stay the model's own unless given
+            # (the GGUF's pooling_type, llama-server's L2 default --embd-normalize 2)
+            "embedding": _flag,
+            "pooling": _choice("none", "mean", "cls", "last", "rank"),
+            "embd-normalize": _int(-1, 2),
         },
         "env": {},
     },
