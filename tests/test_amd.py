@@ -1768,7 +1768,9 @@ class AmdHelperTests(unittest.TestCase):
         self.assertEqual(layout(good, fstat=root_fstat())[1], "/system.slice/docker-")
         cfg.write_text(json.dumps({"cgroup-parent": ""}))
         with self.assertRaisesRegex(helper.HelperError, "/daemon.json is not a root-owned JSON object"):
-            layout(good)                                   # real stat: owned by the test user
+            layout(good, fstat=lambda fd: root_fstat(uid=1000)(fd))   # not root-owned (also when run as root)
+        with self.assertRaisesRegex(helper.HelperError, "/daemon.json is not a root-owned JSON object"):
+            layout(good, fstat=root_fstat(mode=0o664))               # group-writable
         cfg.unlink()
         # an unsupported or untrusted layout refuses the start before anything is stopped or started
         self.write_handoff4()
