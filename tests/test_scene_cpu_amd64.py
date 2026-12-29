@@ -73,21 +73,27 @@ class AmdSceneCpuTemplateTests(unittest.TestCase):
                     render_node="/dev/dri/renderD128", driver="amdgpu"), policy=platform_mod.Policy(True))
             self.assertEqual((sorted(r.id for r in good), bad), (sorted(f.stem for f in AMD.glob("*.json")), []))
             images = {"scene-cpu-amd64": {"image": "raytone/scene-cpu-amd64@sha256:" + "a" * 64},
-                      "llamacpp-amd-gfx1151": {"image": "raytone/llamacpp-amd-gfx1151@sha256:" + "b" * 64}}
+                      "llamacpp-amd-gfx1151": {"image": "raytone/llamacpp-amd-gfx1151@sha256:" + "b" * 64},
+                      "comfyui-amd-gfx1151": {"image": "raytone/comfyui-amd-gfx1151@sha256:" + "c" * 64}}
             for r in good:
                 self.assertEqual(recipes.status(r, hf)["state"], "ready")
                 s, = recipes.specs(r, hf, images=images)
                 c = r.components[0]
-                self.assertEqual(s.image, images["scene-cpu-amd64" if c.engine in spec.SCENE_CPU
-                                                else "llamacpp-amd-gfx1151"]["image"])
                 if c.engine in spec.SCENE_CPU:
+                    self.assertEqual(s.image, images["scene-cpu-amd64"]["image"])
                     self.assertIn(s.engine, spec.SCENE_CPU)
-                else:
+                elif c.engine == "llamacpp":
+                    self.assertEqual(s.image, images["llamacpp-amd-gfx1151"]["image"])
                     self.assertEqual(s.engine, "llamacpp")
                     # the permit binds one GGUF file name without a directory: the first shard
                     self.assertEqual(s.args["model-file"], c.args["model-file"])
                     self.assertNotIn("/", s.args["model-file"])
                     self.assertEqual(s.role, "chat")
+                else:
+                    # the video engine: the whole snapshot is the model, no per-instance args
+                    self.assertEqual((c.engine, s.engine, s.role), ("comfyui", "comfyui", "video"))
+                    self.assertEqual(s.image, images["comfyui-amd-gfx1151"]["image"])
+                    self.assertEqual(s.args, {})
 
 
 class AmdQwen4TemplateTests(unittest.TestCase):
@@ -122,6 +128,35 @@ class AmdQwen4TemplateTests(unittest.TestCase):
         second = c.args["model-file"].replace("00001-of-00002", "00002-of-00002")
         self.assertTrue(any(p.endswith(second) for p in c.include))
         self.assertTrue(any(p.endswith(c.args["model-file"]) for p in c.include))
+
+
+class AmdPiH3TemplateTests(unittest.TestCase):
+    """The gfx1151 pi-h3 template: the kit-v4 six-file store on the ComfyUI ROCm image."""
+
+    def test_template_matches_the_amd_delivery_and_the_comfyui_engine(self):
+        from core import video
+        f = AMD / "amd-gfx1151-pi-h3.json"
+        r = recipes.load(json.loads(f.read_text(encoding="utf-8")))
+        self.assertEqual(r.id, "amd-gfx1151-pi-h3")
+        self.assertIn(r.id, delivery.AMD_IDS)
+        self.assertIn(r.id, {f"amd-gfx1151-{x}" for x in delivery.STAGES["s4"]})
+        self.assertEqual(r.platforms, ("amd-gfx1151",))
+        self.assertEqual(len(r.components), 1)
+        self.assertEqual(r.default_model, "pi-h3")
+        c = r.components[0]
+        self.assertEqual((c.role, c.served_name, c.engine, c.image, c.memory_gib),
+                         ("video", "pi-h3", "comfyui", "raytone/comfyui-amd-gfx1151@local", 50))
+        self.assertEqual((c.repo, c.revision), ("Comfy-Org/MiniMax-H3",
+                                                "bf92c4091e333e69b8ca1998e0a669f15cb0832b"))
+        self.assertEqual(c.args, {})
+        self.assertEqual(c.env, {})
+        self.assertLessEqual(c.memory_gib, r.memory_gib)
+        # every file the pi-H3 workflow loads is in the include list, and nothing else
+        needed = {video.FILES["unet"], video.FILES["clip"], video.FILES["vae"], video.FILES["audio_vae"],
+                  video.FILES["lora2"], video.FILES["lora4"]}
+        self.assertEqual({p.rsplit("/", 1)[-1] for p in c.include}, needed)
+        self.assertEqual(len(c.include), 6)
+        self.assertNotIn(video.FILES["lora"], {p.rsplit("/", 1)[-1] for p in c.include})
 
 
 class AmdSceneCpuDockerfileTests(unittest.TestCase):

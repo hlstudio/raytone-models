@@ -48,7 +48,7 @@ RUN grep -vE '^(torch|torchvision|torchaudio)([^a-z_-]|$)' /opt/ComfyUI/requirem
 RUN --mount=type=bind,source=.,target=/build \
     set -eu; \
     if ls /build/wheels/torch-*.whl >/dev/null 2>&1; then \
-      /usr/local/bin/python3 -m pip install --no-cache-dir --no-index --find-links /build/wheels \
+      /usr/local/bin/python3 -m pip install --no-cache-dir --find-links /build/wheels --index-url "$PYPI_INDEX" \
           "torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}"; \
     else \
       /usr/local/bin/python3 -m pip install --no-cache-dir --index-url "$TORCH_INDEX" --extra-index-url "$PYPI_INDEX" \

@@ -48,9 +48,9 @@ class ComfyuiAmdDockerfileTests(unittest.TestCase):
         self.assertIn("ARG TORCHVISION_VERSION=0.28.0+rocm7.2", self.live)
         self.assertIn("ARG TORCHAUDIO_VERSION=2.11.0+rocm7.2", self.live)
         self.assertIn("grep -vE '^(torch|torchvision|torchaudio)([^a-z_-]|$)' /opt/ComfyUI/requirements.txt > /tmp/requirements.txt", self.live)
-        # wheels/ in the build context makes the torch install offline; otherwise TORCH_INDEX
+        # wheels/ in the build context makes the torch install local; otherwise TORCH_INDEX
         self.assertIn('if ls /build/wheels/torch-*.whl >/dev/null 2>&1; then', self.live)
-        self.assertIn("--no-index --find-links /build/wheels", self.live)
+        self.assertIn("--find-links /build/wheels --index-url \"$PYPI_INDEX\"", self.live)
         self.assertIn('--index-url "$TORCH_INDEX" --extra-index-url "$PYPI_INDEX"', self.live)
         self.assertIn('"torch==${TORCH_VERSION}" "torchvision==${TORCHVISION_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}"', self.live)
 
